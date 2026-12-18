@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use jxvgpu_core::{ActQ8_0Block, JxError, JxResult};
+use jxvgpu_core::{ActQ8_0Block, ActQ8_KBlock, JxError, JxResult};
 use jxvgpu_kernels::SimdDispatcher;
 use jxvgpu_scheduler::ParallelExecutor;
 use jxvgpu_tensor::{bf16_to_f32, f16_to_f32, f32_to_f16};
@@ -702,6 +702,101 @@ impl QuantizedWeightMatrix {
         //   FP32 prompt-prefill parity vs `llama.cpp`.
         // - On AVX2-only and ARM64 NEON hosts, ALL `seq_len >= 1` use ActQ8_0 integer SIMD.
         let vnni_packed = self.vnni_packed;
+        let use_act_q8_k = dispatcher.supports_q8_k_gemv()
+            && Self::is_k_quant_format(fmt)
+            && !vnni_packed
+            && in_f.is_multiple_of(QK_K);
+
+        if use_act_q8_k {
+            let blocks_per_vec = in_f / QK_K;
+            let total_blocks = seq_len * blocks_per_vec;
+            // Q8_K super-blocks are 292 bytes; cap the stack path at ~37 KiB.
+            const STACK_CAP: usize = 128;
+            let mut stack_buf = [ActQ8_KBlock::default(); STACK_CAP];
+            let mut heap_buf = Vec::new();
+            let qx: &mut [ActQ8_KBlock] = if total_blocks <= STACK_CAP {
+                &mut stack_buf[..total_blocks]
+            } else {
+                heap_buf.resize(total_blocks, ActQ8_KBlock::default());
+                &mut heap_buf[..]
+            };
+            dispatcher.dispatch_quantize_act_q8_k_f32(input, qx)?;
+            let qx_slice: &[ActQ8_KBlock] = qx;
+
+            if seq_len == 1 {
+                if let (true, Some(exec)) = (use_parallel, executor) {
+                    let chunk = row_chunk(out_f, exec.num_workers(), false);
+                    let pqx = SendConstPtr(qx_slice.as_ptr());
+                    let pb = SendConstPtr(all_bytes.as_ptr());
+                    let pout = SendMutPtr(out.as_mut_ptr());
+                    let disp = dispatcher.clone();
+
+                    return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                        let rows = o_end - o_start;
+                        // SAFETY: weights and qx outlive `parallel_for`; output rows are disjoint.
+                        let w_chunk = unsafe {
+                            std::slice::from_raw_parts(
+                                pb.get().add(o_start * row_bytes),
+                                rows * row_bytes,
+                            )
+                        };
+                        let qx_ref =
+                            unsafe { std::slice::from_raw_parts(pqx.get(), blocks_per_vec) };
+                        let out_chunk = unsafe {
+                            std::slice::from_raw_parts_mut(pout.get().add(o_start), rows)
+                        };
+                        matvec_weight_chunk_q8_k(fmt, w_chunk, qx_ref, out_chunk, &disp)
+                    });
+                }
+                return matvec_weight_chunk_q8_k(fmt, all_bytes, qx_slice, out, dispatcher);
+            }
+
+            if let (true, Some(exec)) = (use_parallel, executor) {
+                let chunk = row_chunk(out_f, exec.num_workers(), false);
+                let pqx = SendConstPtr(qx_slice.as_ptr());
+                let pb = SendConstPtr(all_bytes.as_ptr());
+                let pout = SendMutPtr(out.as_mut_ptr());
+                let disp = dispatcher.clone();
+
+                return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                    let rows = o_end - o_start;
+                    // SAFETY: weights/qx outlive `parallel_for`; output column ranges are disjoint.
+                    let w_chunk = unsafe {
+                        std::slice::from_raw_parts(
+                            pb.get().add(o_start * row_bytes),
+                            rows * row_bytes,
+                        )
+                    };
+                    let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), total_blocks) };
+                    let mut local_out = vec![0.0f32; seq_len * rows];
+                    matmul_weight_chunk_q8_k(
+                        fmt,
+                        w_chunk,
+                        qx_ref,
+                        &mut local_out,
+                        seq_len,
+                        rows,
+                        in_f,
+                        &disp,
+                    )?;
+                    for s in 0..seq_len {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                pout.get().add(s * out_f + o_start),
+                                rows,
+                            )
+                        };
+                        dst.copy_from_slice(&local_out[s * rows..(s + 1) * rows]);
+                    }
+                    Ok(())
+                });
+            }
+
+            return matmul_weight_chunk_q8_k(
+                fmt, all_bytes, qx_slice, out, seq_len, out_f, in_f, dispatcher,
+            );
+        }
+
         let use_act_q8_0 = dispatcher.supports_int8_avx2_gemv()
             && Self::is_act_q8_0_format(fmt)
             && in_f.is_multiple_of(32)
@@ -1008,6 +1103,110 @@ impl QuantizedWeightMatrix {
         executor: Option<&ParallelExecutor>,
     ) -> JxResult<()> {
         let in_f = wq.in_features;
+        let can_fuse_q8_k = dispatcher.supports_q8_k_gemv()
+            && wk.in_features == in_f
+            && wv.in_features == in_f
+            && in_f.is_multiple_of(QK_K)
+            && input.len() == in_f
+            && out_q.len() == wq.out_features
+            && out_k.len() == wk.out_features
+            && out_v.len() == wv.out_features
+            && Self::is_k_quant_format(wq.format)
+            && Self::is_k_quant_format(wk.format)
+            && Self::is_k_quant_format(wv.format)
+            && !(wq.vnni_packed || wk.vnni_packed || wv.vnni_packed);
+
+        if can_fuse_q8_k {
+            let num_blocks = in_f / QK_K;
+            const STACK_CAP: usize = 128;
+            let mut stack_buf = [ActQ8_KBlock::default(); STACK_CAP];
+            let mut heap_buf = Vec::new();
+            let qx: &mut [ActQ8_KBlock] = if num_blocks <= STACK_CAP {
+                &mut stack_buf[..num_blocks]
+            } else {
+                heap_buf.resize(num_blocks, ActQ8_KBlock::default());
+                &mut heap_buf[..]
+            };
+            dispatcher.dispatch_quantize_act_q8_k_f32(input, qx)?;
+            let qx_slice: &[ActQ8_KBlock] = qx;
+
+            let q_rows = wq.out_features;
+            let k_rows = wk.out_features;
+            let v_rows = wv.out_features;
+            let total_rows = q_rows + k_rows + v_rows;
+            let use_parallel =
+                executor.is_some_and(|e| e.num_workers() > 1) && total_rows * in_f >= 131_072;
+
+            if let (true, Some(exec)) = (use_parallel, executor) {
+                let chunk = row_chunk(total_rows, exec.num_workers(), false);
+                let pqx = SendConstPtr(qx_slice.as_ptr());
+                let pwq = SendConstPtr(wq.bytes.as_bytes().as_ptr());
+                let pwk = SendConstPtr(wk.bytes.as_bytes().as_ptr());
+                let pwv = SendConstPtr(wv.bytes.as_bytes().as_ptr());
+                let poq = SendMutPtr(out_q.as_mut_ptr());
+                let pok = SendMutPtr(out_k.as_mut_ptr());
+                let pov = SendMutPtr(out_v.as_mut_ptr());
+                let fq = wq.format;
+                let fk = wk.format;
+                let fv = wv.format;
+                let rbq = wq.row_bytes;
+                let rbk = wk.row_bytes;
+                let rbv = wv.row_bytes;
+                let disp = dispatcher.clone();
+
+                return exec.parallel_for(total_rows, chunk, move |g_start, g_end| {
+                    // SAFETY: qx, weights, and disjoint output ranges outlive `parallel_for`.
+                    let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
+                    if g_start < q_rows {
+                        let s = g_start;
+                        let e = g_end.min(q_rows);
+                        let rows = e - s;
+                        let w_chunk = unsafe {
+                            std::slice::from_raw_parts(pwq.get().add(s * rbq), rows * rbq)
+                        };
+                        let o_chunk =
+                            unsafe { std::slice::from_raw_parts_mut(poq.get().add(s), rows) };
+                        matvec_weight_chunk_q8_k(fq, w_chunk, qx_ref, o_chunk, &disp)?;
+                    }
+                    let k_off = q_rows;
+                    let k_lim = q_rows + k_rows;
+                    if g_end > k_off && g_start < k_lim {
+                        let s = g_start.saturating_sub(k_off);
+                        let e = g_end.min(k_lim) - k_off;
+                        let rows = e - s;
+                        let w_chunk = unsafe {
+                            std::slice::from_raw_parts(pwk.get().add(s * rbk), rows * rbk)
+                        };
+                        let o_chunk =
+                            unsafe { std::slice::from_raw_parts_mut(pok.get().add(s), rows) };
+                        matvec_weight_chunk_q8_k(fk, w_chunk, qx_ref, o_chunk, &disp)?;
+                    }
+                    if g_end > k_lim {
+                        let s = g_start.saturating_sub(k_lim);
+                        let e = g_end - k_lim;
+                        let rows = e - s;
+                        let w_chunk = unsafe {
+                            std::slice::from_raw_parts(pwv.get().add(s * rbv), rows * rbv)
+                        };
+                        let o_chunk =
+                            unsafe { std::slice::from_raw_parts_mut(pov.get().add(s), rows) };
+                        matvec_weight_chunk_q8_k(fv, w_chunk, qx_ref, o_chunk, &disp)?;
+                    }
+                    Ok(())
+                });
+            }
+
+            matvec_weight_chunk_q8_k(wq.format, wq.bytes.as_bytes(), qx_slice, out_q, dispatcher)?;
+            matvec_weight_chunk_q8_k(wk.format, wk.bytes.as_bytes(), qx_slice, out_k, dispatcher)?;
+            return matvec_weight_chunk_q8_k(
+                wv.format,
+                wv.bytes.as_bytes(),
+                qx_slice,
+                out_v,
+                dispatcher,
+            );
+        }
+
         let can_fuse = dispatcher.supports_int8_avx2_gemv()
             && wk.in_features == in_f
             && wv.in_features == in_f
@@ -1159,6 +1358,85 @@ impl QuantizedWeightMatrix {
     ) -> JxResult<()> {
         let in_f = w_gate.in_features;
         let out_f = w_gate.out_features;
+        let can_fuse_q8_k = dispatcher.supports_q8_k_gemv()
+            && w_up.in_features == in_f
+            && w_up.out_features == out_f
+            && in_f.is_multiple_of(QK_K)
+            && input.len() == in_f
+            && out_gate.len() == out_f
+            && up_scratch.len() == out_f
+            && Self::is_k_quant_format(w_gate.format)
+            && Self::is_k_quant_format(w_up.format)
+            && !(w_gate.vnni_packed || w_up.vnni_packed);
+
+        if can_fuse_q8_k {
+            let num_blocks = in_f / QK_K;
+            const STACK_CAP: usize = 128;
+            let mut stack_buf = [ActQ8_KBlock::default(); STACK_CAP];
+            let mut heap_buf = Vec::new();
+            let qx: &mut [ActQ8_KBlock] = if num_blocks <= STACK_CAP {
+                &mut stack_buf[..num_blocks]
+            } else {
+                heap_buf.resize(num_blocks, ActQ8_KBlock::default());
+                &mut heap_buf[..]
+            };
+            dispatcher.dispatch_quantize_act_q8_k_f32(input, qx)?;
+            let qx_slice: &[ActQ8_KBlock] = qx;
+            let use_parallel =
+                executor.is_some_and(|e| e.num_workers() > 1) && 2 * out_f * in_f >= 131_072;
+
+            if let (true, Some(exec)) = (use_parallel, executor) {
+                let chunk = row_chunk(out_f, exec.num_workers(), false);
+                let pqx = SendConstPtr(qx_slice.as_ptr());
+                let pwg = SendConstPtr(w_gate.bytes.as_bytes().as_ptr());
+                let pwu = SendConstPtr(w_up.bytes.as_bytes().as_ptr());
+                let pog = SendMutPtr(out_gate.as_mut_ptr());
+                let pou = SendMutPtr(up_scratch.as_mut_ptr());
+                let fg = w_gate.format;
+                let fu = w_up.format;
+                let rbg = w_gate.row_bytes;
+                let rbu = w_up.row_bytes;
+                let disp = dispatcher.clone();
+
+                return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                    let rows = o_end - o_start;
+                    // SAFETY: Disjoint row slices across workers; joined before return.
+                    let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
+                    let wg_chunk = unsafe {
+                        std::slice::from_raw_parts(pwg.get().add(o_start * rbg), rows * rbg)
+                    };
+                    let wu_chunk = unsafe {
+                        std::slice::from_raw_parts(pwu.get().add(o_start * rbu), rows * rbu)
+                    };
+                    let g_chunk =
+                        unsafe { std::slice::from_raw_parts_mut(pog.get().add(o_start), rows) };
+                    let u_chunk =
+                        unsafe { std::slice::from_raw_parts_mut(pou.get().add(o_start), rows) };
+                    matvec_weight_chunk_q8_k(fg, wg_chunk, qx_ref, g_chunk, &disp)?;
+                    matvec_weight_chunk_q8_k(fu, wu_chunk, qx_ref, u_chunk, &disp)?;
+                    crate::silu::silu_mul_inplace(g_chunk, u_chunk);
+                    Ok(())
+                });
+            }
+
+            matvec_weight_chunk_q8_k(
+                w_gate.format,
+                w_gate.bytes.as_bytes(),
+                qx_slice,
+                out_gate,
+                dispatcher,
+            )?;
+            matvec_weight_chunk_q8_k(
+                w_up.format,
+                w_up.bytes.as_bytes(),
+                qx_slice,
+                up_scratch,
+                dispatcher,
+            )?;
+            crate::silu::silu_mul_inplace(&mut out_gate[..out_f], &up_scratch[..out_f]);
+            return Ok(());
+        }
+
         let can_fuse = dispatcher.supports_int8_avx2_gemv()
             && w_up.in_features == in_f
             && w_up.out_features == out_f
@@ -1267,6 +1545,14 @@ impl QuantizedWeightMatrix {
                 | WeightFormat::Q4K
                 | WeightFormat::Q5K
                 | WeightFormat::Q6K
+        )
+    }
+
+    #[inline]
+    fn is_k_quant_format(fmt: WeightFormat) -> bool {
+        matches!(
+            fmt,
+            WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
         )
     }
 }
@@ -1476,6 +1762,55 @@ fn matmul_weight_chunk_q8_0(
         }
         other => Err(JxError::Unsupported(format!(
             "ActQ8_0 batched integer GEMM is not defined for weight format {other}"
+        ))),
+    }
+}
+
+fn matvec_weight_chunk_q8_k(
+    fmt: WeightFormat,
+    w_chunk: &[u8],
+    qx: &[ActQ8_KBlock],
+    out: &mut [f32],
+    dispatcher: &SimdDispatcher,
+) -> JxResult<()> {
+    match fmt {
+        WeightFormat::Q3K => dispatcher.dispatch_matvec_q3_k_q8_k(w_chunk, qx, out),
+        WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_q8_k(w_chunk, qx, out),
+        WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_q8_k(w_chunk, qx, out),
+        WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_q8_k(w_chunk, qx, out),
+        other => Err(JxError::Unsupported(format!(
+            "ActQ8_K integer GEMV is not defined for weight format {other}"
+        ))),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn matmul_weight_chunk_q8_k(
+    fmt: WeightFormat,
+    w_chunk: &[u8],
+    qx: &[ActQ8_KBlock],
+    out: &mut [f32],
+    seq_len: usize,
+    out_rows: usize,
+    in_cols: usize,
+    dispatcher: &SimdDispatcher,
+) -> JxResult<()> {
+    match fmt {
+        WeightFormat::Q3K => {
+            dispatcher.dispatch_matmul_q3_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q4K => {
+            dispatcher.dispatch_matmul_q4_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q5K => {
+            dispatcher.dispatch_matmul_q5_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        WeightFormat::Q6K => {
+            dispatcher.dispatch_matmul_q6_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
+        }
+        other => Err(JxError::Unsupported(format!(
+            "ActQ8_K batched integer GEMM is not defined for weight format {other}"
         ))),
     }
 }
@@ -3143,5 +3478,238 @@ mod tests {
         for (p, q) in ob_plain.iter().zip(&ob_packed) {
             assert!((p - q).abs() < 5e-2, "batch mismatch: plain={p} packed={q}");
         }
+    }
+
+    /// Builds a deterministic, valid raw Q4_K weight matrix. `from_f32` cannot quantize
+    /// K-quants, so tests that need real Q4_K weights assemble GGUF blocks directly.
+    fn raw_q4_k_matrix(out_f: usize, in_f: usize, seed: u32) -> QuantizedWeightMatrix {
+        assert!(in_f.is_multiple_of(QK_K));
+        let blocks_per_row = in_f / QK_K;
+        let mut raw = Vec::with_capacity(out_f * blocks_per_row * 144);
+        for r in 0..out_f {
+            for b in 0..blocks_per_row {
+                let s = seed
+                    .wrapping_add((r as u32).wrapping_mul(97))
+                    .wrapping_add((b as u32).wrapping_mul(13));
+                raw.extend_from_slice(&f32_to_f16(0.02 + 0.001 * (s % 7) as f32).to_le_bytes());
+                raw.extend_from_slice(&f32_to_f16(0.01 + 0.0005 * (s % 5) as f32).to_le_bytes());
+                for i in 0..12u32 {
+                    raw.push((s.wrapping_mul(17).wrapping_add(i * 29) & 0xFF) as u8);
+                }
+                for i in 0..128u32 {
+                    raw.push((s.wrapping_mul(31).wrapping_add(i * 11) & 0xFF) as u8);
+                }
+            }
+        }
+        QuantizedWeightMatrix {
+            out_features: out_f,
+            in_features: in_f,
+            format: WeightFormat::Q4K,
+            row_bytes: blocks_per_row * 144,
+            bytes: WeightBytes::Owned(Arc::new(raw)),
+            vnni_packed: false,
+            _mem_guard: None,
+        }
+    }
+
+    #[test]
+    fn q8_k_quantize_act_matches_reference_and_bsums() {
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 4);
+
+        // Three super-blocks with distinct magnitude profiles, including an all-negative block
+        // (exercises the signed `d = -max/127` path in the reference quantizer).
+        let mut x = Vec::with_capacity(3 * QK_K);
+        for i in 0..QK_K {
+            x.push(((i * 37 % 101) as f32 - 50.0) * 0.03);
+        }
+        for i in 0..QK_K {
+            x.push(-(((i * 11 % 53) as f32) + 0.5) * 0.2);
+        }
+        for i in 0..QK_K {
+            x.push(if i % 7 == 0 {
+                4.0
+            } else {
+                ((i % 13) as f32 - 6.0) * 0.01
+            });
+        }
+
+        let mut qx = vec![ActQ8_KBlock::default(); 3];
+        disp.dispatch_quantize_act_q8_k_f32(&x, &mut qx)
+            .expect("quantize q8_k");
+
+        for b in 0..3 {
+            let xb = &x[b * QK_K..(b + 1) * QK_K];
+            let blk = &qx[b];
+            assert!(blk.d != 0.0, "block {b}: zero scale for non-zero input");
+            let step = blk.d.abs();
+            for j in 0..QK_K {
+                let q = blk.qs[j];
+                assert!(
+                    (-127..=127).contains(&q),
+                    "block {b} elem {j}: qs {q} outside Q8_K range"
+                );
+                let err = (xb[j] - q as f32 * blk.d).abs();
+                // Round-to-nearest guarantees at most half a quantization step; allow a
+                // sliver for float rounding.
+                assert!(
+                    err <= 0.5 * step * (1.0 + 1e-6) + 1e-6,
+                    "block {b} elem {j}: |x - q*d| = {err} exceeds half step {}",
+                    0.5 * step
+                );
+            }
+            for g in 0..16 {
+                let sum: i32 = blk.qs[g * 16..(g + 1) * 16].iter().map(|&q| q as i32).sum();
+                assert_eq!(
+                    blk.bsums[g] as i32, sum,
+                    "block {b} group {g}: bsums {} != qs sum {sum}",
+                    blk.bsums[g]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn q4_k_q8_k_matvec_matches_dequantized_reference_and_batched_matmul() {
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 4);
+
+        let rows = 2usize;
+        let w = raw_q4_k_matrix(rows, QK_K, 7);
+        let w_bytes = w.bytes.as_bytes();
+
+        let x: Vec<f32> = (0..QK_K).map(|i| ((i % 23) as f32 - 11.0) * 0.05).collect();
+        let mut qx = vec![ActQ8_KBlock::default(); 1];
+        disp.dispatch_quantize_act_q8_k_f32(&x, &mut qx)
+            .expect("quantize act");
+        let deq_act: Vec<f32> = qx[0].qs.iter().map(|&q| q as f32 * qx[0].d).collect();
+
+        let mut deq_w = vec![0.0f32; QK_K];
+        let mut expected = vec![0.0f32; rows];
+        for r in 0..rows {
+            dequantize_row_bytes(
+                WeightFormat::Q4K,
+                &w_bytes[r * 144..(r + 1) * 144],
+                &mut deq_w,
+            );
+            expected[r] = deq_w.iter().zip(&deq_act).map(|(a, b)| a * b).sum();
+        }
+
+        let mut out = vec![0.0f32; rows];
+        disp.dispatch_matvec_q4_k_q8_k(w_bytes, &qx, &mut out)
+            .expect("q4_k q8_k matvec");
+        for r in 0..rows {
+            let tol = 1e-3 * expected[r].abs().max(1.0);
+            assert!(
+                (out[r] - expected[r]).abs() <= tol,
+                "row {r}: matvec {} != dequantized reference {}",
+                out[r],
+                expected[r]
+            );
+        }
+
+        // The batched GEMM must be bit-identical to running the GEMV once per position.
+        let seq = 3usize;
+        let mut xb = Vec::with_capacity(seq * QK_K);
+        for s in 0..seq {
+            for i in 0..QK_K {
+                xb.push(((i * (7 + s) % 89) as f32 - 44.0) * 0.02 * (s + 1) as f32);
+            }
+        }
+        let mut qxb = vec![ActQ8_KBlock::default(); seq];
+        disp.dispatch_quantize_act_q8_k_f32(&xb, &mut qxb)
+            .expect("quantize act batch");
+        let mut out_mm = vec![0.0f32; seq * rows];
+        disp.dispatch_matmul_q4_k_q8_k(w_bytes, &qxb, &mut out_mm, seq, rows, QK_K)
+            .expect("q4_k q8_k matmul");
+        for s in 0..seq {
+            let mut out_mv = vec![0.0f32; rows];
+            disp.dispatch_matvec_q4_k_q8_k(w_bytes, &qxb[s..s + 1], &mut out_mv)
+                .expect("q4_k q8_k matvec");
+            for r in 0..rows {
+                assert_eq!(
+                    out_mm[s * rows + r],
+                    out_mv[r],
+                    "batched matmul ({}, s={s}, r={r}) != per-position matvec ({})",
+                    out_mm[s * rows + r],
+                    out_mv[r]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_qkv_and_swiglu_q8_k_match_sequential_q4_k() {
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 4);
+        if !disp.supports_q8_k_gemv() {
+            return;
+        }
+        let exec = jxvgpu_scheduler::ParallelExecutor::new(
+            jxvgpu_scheduler::SchedulerConfig::for_workers(
+                4,
+                jxvgpu_scheduler::SchedulingPolicy::Balanced,
+            ),
+        );
+
+        let in_f = QK_K;
+        let q_f = 512usize;
+        let kv_f = 128usize;
+        let inter_f = 1024usize;
+        let x: Vec<f32> = (0..in_f).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
+
+        // QKV fusion: sizes chosen so both the fused and sequential paths cross the
+        // 131_072 `total_rows * in_f` parallel threshold.
+        let wq = raw_q4_k_matrix(q_f, in_f, 1);
+        let wk = raw_q4_k_matrix(kv_f, in_f, 2);
+        let wv = raw_q4_k_matrix(kv_f, in_f, 3);
+        let (mut q_ref, mut k_ref, mut v_ref) = (vec![0.0; q_f], vec![0.0; kv_f], vec![0.0; kv_f]);
+        wq.linear_forward(&x, 1, &mut q_ref, &disp, Some(&exec))
+            .unwrap();
+        wk.linear_forward(&x, 1, &mut k_ref, &disp, Some(&exec))
+            .unwrap();
+        wv.linear_forward(&x, 1, &mut v_ref, &disp, Some(&exec))
+            .unwrap();
+        let (mut q_out, mut k_out, mut v_out) = (vec![0.0; q_f], vec![0.0; kv_f], vec![0.0; kv_f]);
+        QuantizedWeightMatrix::linear_forward_triple_vec(
+            &wq,
+            &wk,
+            &wv,
+            &x,
+            &mut q_out,
+            &mut k_out,
+            &mut v_out,
+            &disp,
+            Some(&exec),
+        )
+        .expect("fused qkv q8_k");
+        assert_eq!(q_ref, q_out, "fused QKV Q != sequential");
+        assert_eq!(k_ref, k_out, "fused QKV K != sequential");
+        assert_eq!(v_ref, v_out, "fused QKV V != sequential");
+
+        // SwiGLU fusion (2 * inter_f * in_f = 524_288 crosses the parallel threshold).
+        let wg = raw_q4_k_matrix(inter_f, in_f, 4);
+        let wu = raw_q4_k_matrix(inter_f, in_f, 5);
+        let mut g_ref = vec![0.0f32; inter_f];
+        let mut u_ref = vec![0.0f32; inter_f];
+        wg.linear_forward(&x, 1, &mut g_ref, &disp, Some(&exec))
+            .unwrap();
+        wu.linear_forward(&x, 1, &mut u_ref, &disp, Some(&exec))
+            .unwrap();
+        crate::silu::silu_mul_inplace(&mut g_ref, &u_ref);
+
+        let mut g_fused = vec![0.0f32; inter_f];
+        let mut u_scratch = vec![0.0f32; inter_f];
+        QuantizedWeightMatrix::linear_forward_swiglu_vec(
+            &wg,
+            &wu,
+            &x,
+            &mut g_fused,
+            &mut u_scratch,
+            &disp,
+            Some(&exec),
+        )
+        .expect("fused swiglu q8_k");
+        assert_eq!(g_ref, g_fused, "fused SwiGLU != sequential");
     }
 }

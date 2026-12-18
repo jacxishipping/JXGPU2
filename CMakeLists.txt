@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(JXVGPU_BUILD_TESTS "Build standalone C++ C ABI tests" ON)
+option(JXVGPU_BUILD_KERNEL_BENCH "Build the Q8_K kernel microbenchmark" OFF)
 option(JXVGPU_ENABLE_SANITIZERS "Enable ASan/UBSan where supported" OFF)
 
 add_library(jxvgpu_kernels STATIC
@@ -58,4 +59,9 @@ if(JXVGPU_BUILD_TESTS)
         endif()
     endif()
     add_test(NAME jxvgpu_abi_tests COMMAND jxvgpu_abi_tests)
+endif()
+
+if(JXVGPU_BUILD_KERNEL_BENCH)
+    add_executable(jxvgpu_kernel_bench cpp/tests/bench_q8k.cpp)
+    target_link_libraries(jxvgpu_kernel_bench PRIVATE jxvgpu_kernels)
 endif()

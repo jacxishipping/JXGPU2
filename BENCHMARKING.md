@@ -30,4 +30,31 @@ To compare JX-VGPU fairly against external engines (OpenBLAS, BLIS, oneDNN, `lla
 2. Use identical matrix shapes / GGUF quantization (`Q8_0`, `Q4_0`) and context lengths.
 3. Verify numerical agreement against the Scalar FP32/FP64 reference before accepting any speedup.
 
+### 3.1 llama.cpp decode comparison protocol
+
+`scripts/compare_llama_bench.ps1` implements the acceptance protocol used for the
+K-quant decode work. It requires a release build of `jxvgpu` and a llama.cpp
+`llama-cli` binary, and runs both engines against the same GGUF files.
+
+Protocol:
+- Fixed prompt `Once upon a time`, `temperature 0`, `seed 42`, 8 threads, 32 generated tokens, EOS ignored.
+- One warm-up run per engine, then the median of N measured runs (default 5).
+- Model pages are preloaded before every run so mmap page faults are not timed and neither engine benefits from the other's page-cache warming.
+- JX-VGPU and llama.cpp runs are interleaved (alternating which engine runs first) so thermal drift and noisy-neighbour effects hit both engines equally.
+- Decode gate: `JX tok/s ÷ llama.cpp tok/s ≥ 1.10` on every model. Prefill throughput is reported separately (target ≥ 1.0x, not a gate).
+- The paired-ratio median (per-run JX/llama ratios, then median) is printed alongside the ratio-of-medians to expose run-to-run noise.
+
+```powershell
+# Full gate run (default models, 5 runs)
+pwsh -NoLogo -NoProfile -File scripts/compare_llama_bench.ps1
+
+# Quick measurement without failing the shell on a missed gate
+pwsh -NoLogo -NoProfile -File scripts/compare_llama_bench.ps1 -Runs 3 -NoGate
+
+# Single model / custom binaries
+pwsh -NoLogo -NoProfile -File scripts/compare_llama_bench.ps1 -Models 'models\qwen2.5-7b-instruct-q3_k_m.gguf' -JxExe target\release\jxvgpu.exe -LlamaExe "$env:TEMP\llama.cpp\build\bin\Release\llama-cli.exe"
+```
+
+Because CPU inference on a shared host is bandwidth-bound and noisy, judge results by the interleaved paired medians across repeated invocations rather than a single absolute number.
+
 See [PERFORMANCE.md](PERFORMANCE.md) for the measured Phase 3–5 reference numbers recorded on the Xeon Platinum 8259CL host.

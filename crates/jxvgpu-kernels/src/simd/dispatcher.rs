@@ -634,6 +634,14 @@ impl SimdDispatcher {
             || self.selected_isa == SimdTier::Neon
     }
 
+    /// Returns true when the active ISA tier can execute the Q8_K quantized-activation
+    /// K-quant GEMV/GEMM kernels. These kernels are implemented for x86 AVX2+FMA+F16C;
+    /// AVX-512 hosts intentionally use the 256-bit implementation to avoid frequency
+    /// downclocking, since the current kernels do not require AVX-512 VNNI.
+    pub fn supports_q8_k_gemv(&self) -> bool {
+        matches!(self.selected_isa, SimdTier::Avx2Fma | SimdTier::Avx512) && self.has_f16c
+    }
+
     /// Host can run the VNNI-packed rows-in-lanes kernels (repacked weights + `vpdpbusd`).
     pub fn supports_vnni_packed(&self) -> bool {
         self.selected_isa == SimdTier::Avx512
@@ -1221,6 +1229,137 @@ impl SimdDispatcher {
             _ => CppKernelBridge::matmul_q3_k_q8_0_scalar(w, qx, out, seq_len, out_rows, in_cols),
         }
     }
+
+    // --- Q8_K quantized-activation K-quant kernels (ABI 0.12.0) ---
+
+    /// Quantizes an FP32 activation vector into 256-weight Q8_K super-blocks.
+    pub fn dispatch_quantize_act_q8_k_f32(
+        &self,
+        x: &[f32],
+        out_blocks: &mut [jxvgpu_core::ActQ8_KBlock],
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::quantize_act_q8_k_f32_avx2(x, out_blocks)
+        } else {
+            CppKernelBridge::quantize_act_q8_k_f32_scalar(x, out_blocks)
+        }
+    }
+
+    pub fn dispatch_matvec_q3_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matvec_q3_k_q8_k_avx2(w, qx, out)
+        } else {
+            CppKernelBridge::matvec_q3_k_q8_k_scalar(w, qx, out)
+        }
+    }
+
+    pub fn dispatch_matmul_q3_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        _in_cols: usize,
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matmul_q3_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+        } else {
+            CppKernelBridge::matmul_q3_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
+        }
+    }
+
+    pub fn dispatch_matvec_q4_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matvec_q4_k_q8_k_avx2(w, qx, out)
+        } else {
+            CppKernelBridge::matvec_q4_k_q8_k_scalar(w, qx, out)
+        }
+    }
+
+    pub fn dispatch_matmul_q4_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        _in_cols: usize,
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matmul_q4_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+        } else {
+            CppKernelBridge::matmul_q4_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
+        }
+    }
+
+    pub fn dispatch_matvec_q5_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matvec_q5_k_q8_k_avx2(w, qx, out)
+        } else {
+            CppKernelBridge::matvec_q5_k_q8_k_scalar(w, qx, out)
+        }
+    }
+
+    pub fn dispatch_matmul_q5_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        _in_cols: usize,
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matmul_q5_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+        } else {
+            CppKernelBridge::matmul_q5_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
+        }
+    }
+
+    pub fn dispatch_matvec_q6_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matvec_q6_k_q8_k_avx2(w, qx, out)
+        } else {
+            CppKernelBridge::matvec_q6_k_q8_k_scalar(w, qx, out)
+        }
+    }
+
+    pub fn dispatch_matmul_q6_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        _in_cols: usize,
+    ) -> JxResult<()> {
+        if self.supports_q8_k_gemv() {
+            CppKernelBridge::matmul_q6_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+        } else {
+            CppKernelBridge::matmul_q6_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1268,6 +1407,7 @@ mod tests {
         let d_scalar = SimdDispatcher::try_new(&scalar_cpu, None, 4).expect("default scalar");
         assert_eq!(d_scalar.selected_isa(), SimdTier::Scalar);
         assert_eq!(d_scalar.effective_quant_isa(), SimdTier::Scalar);
+        assert!(!d_scalar.supports_q8_k_gemv());
         assert!(SimdDispatcher::try_new(&scalar_cpu, Some(SimdTier::Scalar), 4).is_ok());
         assert!(matches!(
             SimdDispatcher::try_new(&scalar_cpu, Some(SimdTier::Avx2Fma), 4),
@@ -1299,6 +1439,7 @@ mod tests {
         assert_eq!(d_avx2.selected_isa(), SimdTier::Avx2Fma);
         // Quantized kernels must truthfully report Scalar when F16C is absent.
         assert_eq!(d_avx2.effective_quant_isa(), SimdTier::Scalar);
+        assert!(!d_avx2.supports_q8_k_gemv());
         // Safe downgrade to Scalar is allowed.
         let downgraded = d_avx2
             .clone()
@@ -1337,11 +1478,13 @@ mod tests {
         let d_512 = SimdDispatcher::try_new(&avx512_cpu, None, 4).expect("avx512");
         assert_eq!(d_512.selected_isa(), SimdTier::Avx512);
         assert_eq!(d_512.effective_quant_isa(), SimdTier::Avx512);
+        assert!(d_512.supports_q8_k_gemv());
         let d_down = d_512
             .with_isa_override(SimdTier::Avx2Fma)
             .expect("safe downgrade to avx2");
         assert_eq!(d_down.selected_isa(), SimdTier::Avx2Fma);
         assert_eq!(d_down.effective_quant_isa(), SimdTier::Avx2Fma);
+        assert!(d_down.supports_q8_k_gemv());
 
         // 4. aarch64 NEON CPU
         let arm_cpu = synthetic_host(
@@ -1354,6 +1497,7 @@ mod tests {
         let d_arm = SimdDispatcher::try_new(&arm_cpu, None, 4).expect("neon");
         assert_eq!(d_arm.selected_isa(), SimdTier::Neon);
         assert_eq!(d_arm.effective_quant_isa(), SimdTier::Neon);
+        assert!(!d_arm.supports_q8_k_gemv());
         assert!(d_arm.clone().with_isa_override(SimdTier::Scalar).is_ok());
         assert!(matches!(
             d_arm.with_isa_override(SimdTier::Avx2Fma),

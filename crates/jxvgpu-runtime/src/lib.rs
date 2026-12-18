@@ -987,9 +987,13 @@ impl JxVgpuRuntime {
         let mem_mgr = Arc::new(ModelMemoryManager::new(mem));
         let disp = SimdDispatcher::new(&self.host, None, threads);
         let selected_isa = disp.selected_isa();
+        // Balanced (short spin, then park) wins for token-by-token inference: the executor
+        // is idle between fork-join regions while the main thread quantizes activations and
+        // runs attention bookkeeping, so Throughput's long spin only burns sibling-thread
+        // cycles that the active worker needs.
         let exec = Arc::new(ParallelExecutor::new(SchedulerConfig::for_workers(
             threads,
-            SchedulingPolicy::Throughput,
+            SchedulingPolicy::Balanced,
         )));
 
         let t_load = Instant::now();

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{JxError, JxResult};
 
 pub const EXPECTED_ABI_MAJOR: u32 = 0;
-pub const EXPECTED_ABI_MINOR: u32 = 11;
+pub const EXPECTED_ABI_MINOR: u32 = 12;
 
 /// Quantized-activation Q8_0 block matching `jxvgpu_act_q8_0_block_t` (40 bytes, ABI 0.9.0).
 #[repr(C)]
@@ -19,6 +19,29 @@ pub struct ActQ8_0Block {
 }
 
 const _: () = assert!(std::mem::size_of::<ActQ8_0Block>() == 40);
+
+/// Quantized-activation Q8_K super-block matching `jxvgpu_act_q8_k_block_t`
+/// (292 bytes, ABI 0.12.0): one f32 super-block scale, 256 int8 quants, and
+/// 16 int16 sub-block sums. `blocks_per_row` counts 256-weight super-blocks.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ActQ8_KBlock {
+    pub d: f32,
+    pub qs: [i8; 256],
+    pub bsums: [i16; 16],
+}
+
+impl Default for ActQ8_KBlock {
+    fn default() -> Self {
+        Self {
+            d: 0.0,
+            qs: [0; 256],
+            bsums: [0; 16],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<ActQ8_KBlock>() == 292);
 
 const STATUS_OK: i32 = 0;
 const STATUS_INVALID_ARG: i32 = 1;
@@ -1474,6 +1497,150 @@ extern "C" {
     fn jxvgpu_kernel_matmul_q3_k_q8_0_neon(
         w_q3k: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
+    // ABI 0.12.0 quantized-activation integer SIMD (ActQ8_K, 256-weight super-blocks)
+    fn jxvgpu_quantize_act_q8_k_f32_scalar(
+        x: *const f32,
+        out_blocks: *mut ActQ8_KBlock,
+        num_blocks: usize,
+    ) -> i32;
+    fn jxvgpu_quantize_act_q8_k_f32_avx2(
+        x: *const f32,
+        out_blocks: *mut ActQ8_KBlock,
+        num_blocks: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matvec_q4_k_q8_k_scalar(
+        w_q4k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q4_k_q8_k_avx2(
+        w_q4k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_k_q8_k_scalar(
+        w_q4k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_k_q8_k_avx2(
+        w_q4k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matvec_q5_k_q8_k_scalar(
+        w_q5k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_k_q8_k_avx2(
+        w_q5k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_k_q8_k_scalar(
+        w_q5k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_k_q8_k_avx2(
+        w_q5k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matvec_q6_k_q8_k_scalar(
+        w_q6k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q6_k_q8_k_avx2(
+        w_q6k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q6_k_q8_k_scalar(
+        w_q6k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q6_k_q8_k_avx2(
+        w_q6k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+
+    fn jxvgpu_kernel_matvec_q3_k_q8_k_scalar(
+        w_q3k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q3_k_q8_k_avx2(
+        w_q3k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q3_k_q8_k_scalar(
+        w_q3k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q3_k_q8_k_avx2(
+        w_q3k: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
         out: *mut f32,
         seq_len: usize,
         out_rows: usize,
@@ -3620,6 +3787,451 @@ impl CppKernelBridge {
             jxvgpu_quantize_act_q8_0_f32_avx2(x.as_ptr(), out_blocks.as_mut_ptr(), out_blocks.len())
         };
         map_status(st, "jxvgpu_quantize_act_q8_0_f32_avx2")
+    }
+
+    // --- ABI 0.12.0 ActQ8_K Quantization & Integer SIMD wrappers ---
+
+    pub fn quantize_act_q8_k_f32_scalar(
+        x: &[f32],
+        out_blocks: &mut [ActQ8_KBlock],
+    ) -> JxResult<()> {
+        if x.len() != out_blocks.len().saturating_mul(256) {
+            return Err(JxError::InvalidArgument(format!(
+                "quantize_act_q8_k_f32_scalar: x.len() ({}) != out_blocks.len()*256 ({})",
+                x.len(),
+                out_blocks.len().saturating_mul(256)
+            )));
+        }
+        let st = unsafe {
+            jxvgpu_quantize_act_q8_k_f32_scalar(
+                x.as_ptr(),
+                out_blocks.as_mut_ptr(),
+                out_blocks.len(),
+            )
+        };
+        map_status(st, "jxvgpu_quantize_act_q8_k_f32_scalar")
+    }
+
+    pub fn quantize_act_q8_k_f32_avx2(x: &[f32], out_blocks: &mut [ActQ8_KBlock]) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        if x.len() != out_blocks.len().saturating_mul(256) {
+            return Err(JxError::InvalidArgument(format!(
+                "quantize_act_q8_k_f32_avx2: x.len() ({}) != out_blocks.len()*256 ({})",
+                x.len(),
+                out_blocks.len().saturating_mul(256)
+            )));
+        }
+        let st = unsafe {
+            jxvgpu_quantize_act_q8_k_f32_avx2(x.as_ptr(), out_blocks.as_mut_ptr(), out_blocks.len())
+        };
+        map_status(st, "jxvgpu_quantize_act_q8_k_f32_avx2")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_q8_k_impl(
+        w_bytes: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        bytes_per_block: usize,
+        use_avx2: bool,
+        name: &str,
+        scalar: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_KBlock,
+            *mut f32,
+            usize,
+            usize,
+        ) -> i32,
+        avx2: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_KBlock,
+            *mut f32,
+            usize,
+            usize,
+        ) -> i32,
+    ) -> JxResult<()> {
+        if use_avx2 {
+            Self::ensure_avx2_fma_f16c()?;
+        }
+        let in_cols = qx.len().saturating_mul(256);
+        let bpr = Self::check_matvec_q8_k(
+            w_bytes.len(),
+            qx.len(),
+            out.len(),
+            in_cols,
+            bytes_per_block,
+            name,
+        )?;
+        let kernel = if use_avx2 { avx2 } else { scalar };
+        let st = unsafe {
+            kernel(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                bpr,
+            )
+        };
+        map_status(st, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_q8_k_impl(
+        w_bytes: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+        bytes_per_block: usize,
+        use_avx2: bool,
+        name: &str,
+        scalar: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_KBlock,
+            *mut f32,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> i32,
+        avx2: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_KBlock,
+            *mut f32,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> i32,
+    ) -> JxResult<()> {
+        if use_avx2 {
+            Self::ensure_avx2_fma_f16c()?;
+        }
+        let in_cols = if seq_len == 0 {
+            0
+        } else if qx.len().is_multiple_of(seq_len) {
+            (qx.len() / seq_len)
+                .checked_mul(256)
+                .ok_or_else(|| JxError::InvalidArgument(format!("{name}: ActQ8_K len overflow")))?
+        } else {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: ActQ8_K blocks ({}) not divisible by seq_len ({seq_len})",
+                qx.len()
+            )));
+        };
+        let bpr = Self::check_matmul_q8_k(
+            w_bytes.len(),
+            qx.len(),
+            out.len(),
+            seq_len,
+            out_rows,
+            in_cols,
+            out_stride,
+            bytes_per_block,
+            name,
+        )?;
+        let kernel = if use_avx2 { avx2 } else { scalar };
+        let st = unsafe {
+            kernel(
+                w_bytes.as_ptr() as *const core::ffi::c_void,
+                qx.as_ptr(),
+                out.as_mut_ptr(),
+                seq_len,
+                out_rows,
+                bpr,
+                out_stride,
+            )
+        };
+        map_status(st, name)
+    }
+
+    pub fn matvec_q4_k_q8_k_scalar(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            144,
+            false,
+            "matvec_q4_k_q8_k_scalar",
+            jxvgpu_kernel_matvec_q4_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q4_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matvec_q4_k_q8_k_avx2(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            144,
+            true,
+            "matvec_q4_k_q8_k_avx2",
+            jxvgpu_kernel_matvec_q4_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q4_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q4_k_q8_k_scalar(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            144,
+            false,
+            "matmul_q4_k_q8_k_scalar",
+            jxvgpu_kernel_matmul_q4_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q4_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q4_k_q8_k_avx2(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            144,
+            true,
+            "matmul_q4_k_q8_k_avx2",
+            jxvgpu_kernel_matmul_q4_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q4_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matvec_q5_k_q8_k_scalar(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            176,
+            false,
+            "matvec_q5_k_q8_k_scalar",
+            jxvgpu_kernel_matvec_q5_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q5_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matvec_q5_k_q8_k_avx2(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            176,
+            true,
+            "matvec_q5_k_q8_k_avx2",
+            jxvgpu_kernel_matvec_q5_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q5_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q5_k_q8_k_scalar(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            176,
+            false,
+            "matmul_q5_k_q8_k_scalar",
+            jxvgpu_kernel_matmul_q5_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q5_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q5_k_q8_k_avx2(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            176,
+            true,
+            "matmul_q5_k_q8_k_avx2",
+            jxvgpu_kernel_matmul_q5_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q5_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matvec_q6_k_q8_k_scalar(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            210,
+            false,
+            "matvec_q6_k_q8_k_scalar",
+            jxvgpu_kernel_matvec_q6_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q6_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matvec_q6_k_q8_k_avx2(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            210,
+            true,
+            "matvec_q6_k_q8_k_avx2",
+            jxvgpu_kernel_matvec_q6_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q6_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q6_k_q8_k_scalar(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            210,
+            false,
+            "matmul_q6_k_q8_k_scalar",
+            jxvgpu_kernel_matmul_q6_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q6_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q6_k_q8_k_avx2(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            210,
+            true,
+            "matmul_q6_k_q8_k_avx2",
+            jxvgpu_kernel_matmul_q6_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q6_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matvec_q3_k_q8_k_scalar(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            110,
+            false,
+            "matvec_q3_k_q8_k_scalar",
+            jxvgpu_kernel_matvec_q3_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q3_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matvec_q3_k_q8_k_avx2(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            110,
+            true,
+            "matvec_q3_k_q8_k_avx2",
+            jxvgpu_kernel_matvec_q3_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q3_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q3_k_q8_k_scalar(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            110,
+            false,
+            "matmul_q3_k_q8_k_scalar",
+            jxvgpu_kernel_matmul_q3_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q3_k_q8_k_avx2,
+        )
+    }
+
+    pub fn matmul_q3_k_q8_k_avx2(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            110,
+            true,
+            "matmul_q3_k_q8_k_avx2",
+            jxvgpu_kernel_matmul_q3_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q3_k_q8_k_avx2,
+        )
     }
 
     pub fn matvec_q4_0_q8_0_scalar(
@@ -5854,6 +6466,54 @@ impl CppKernelBridge {
         if w_bytes != expected {
             return Err(JxError::InvalidArgument(format!(
                 "{name}: quantized superblock bytes ({w_bytes}) != expected ({expected})"
+            )));
+        }
+        Ok(bpr)
+    }
+
+    fn check_matvec_q8_k(
+        w_bytes: usize,
+        qx_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+        bytes_per_block: usize,
+        name: &str,
+    ) -> JxResult<usize> {
+        let bpr = Self::check_matvec_quant_k(w_bytes, in_cols, out_rows, bytes_per_block, name)?;
+        if qx_len != bpr {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: ActQ8_K blocks ({qx_len}) != blocks_per_row ({bpr})"
+            )));
+        }
+        Ok(bpr)
+    }
+
+    fn check_matmul_q8_k(
+        w_bytes: usize,
+        qx_len: usize,
+        out_len: usize,
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+        out_stride: usize,
+        bytes_per_block: usize,
+        name: &str,
+    ) -> JxResult<usize> {
+        let bpr = Self::check_matvec_quant_k(w_bytes, in_cols, out_rows, bytes_per_block, name)?;
+        if out_stride < out_rows {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: out_stride ({out_stride}) < out_rows ({out_rows})"
+            )));
+        }
+        let exp_qx = seq_len
+            .checked_mul(bpr)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: ActQ8_K len overflow")))?;
+        let exp_out = seq_len
+            .checked_mul(out_stride)
+            .ok_or_else(|| JxError::InvalidArgument(format!("{name}: out len overflow")))?;
+        if qx_len != exp_qx || out_len < exp_out {
+            return Err(JxError::InvalidArgument(format!(
+                "{name}: ActQ8_K({qx_len}/{exp_qx}) or out({out_len}/{exp_out}) mismatch"
             )));
         }
         Ok(bpr)
