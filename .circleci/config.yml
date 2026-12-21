@@ -1,0 +1,126 @@
+version: 2.1
+
+jobs:
+  linux-arm64-neon:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: arm.large
+    environment:
+      LLAMA_TAG: b13435
+      LLAMA_URL: https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-ubuntu-arm64.tar.gz
+      LLAMA_SHA256: 9a892f7a3741e116fcdb0ab6f1de3cf72ece97fb143572b575ca48fe7840c40a
+      MODEL_URL: https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_0.gguf
+      MODEL_SHA256: da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556
+    steps:
+      - checkout
+
+      - run:
+          name: Confirm native ARM64 host
+          command: |
+            set -euo pipefail
+            arch="$(uname -m)"
+            echo "Host architecture: ${arch}"
+            test "${arch}" = "aarch64"
+
+      - run:
+          name: Install Rust toolchain
+          command: |
+            set -euo pipefail
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup-init.sh
+              sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable
+            fi
+            . "$HOME/.cargo/env"
+            rustc --version
+            cargo --version
+
+      - run:
+          name: Ensure build tools are installed
+          command: |
+            set -euo pipefail
+            if ! command -v cmake >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends cmake python3
+            fi
+
+      - run:
+          name: Run Rust workspace unit, integration, stress & doc tests
+          command: |
+            set -euo pipefail
+            . "$HOME/.cargo/env"
+            cargo test --workspace
+
+      - run:
+          name: Verify C++20 standalone CMake library and tests (Linux ARM64)
+          command: |
+            set -euo pipefail
+            cmake -S . -B build-cpp -DCMAKE_BUILD_TYPE=Release
+            cmake --build build-cpp
+            ctest --test-dir build-cpp --output-on-failure
+
+      - run:
+          name: Build release CLI for NEON benchmark
+          command: |
+            set -euo pipefail
+            . "$HOME/.cargo/env"
+            cargo build --release -p jxvgpu-cli
+
+      - run:
+          name: Download pinned TinyLlama Q4_0 test model
+          command: |
+            set -euo pipefail
+            mkdir -p /tmp/models
+            curl -fsSL --retry 3 -o /tmp/models/tinyllama-q4_0.gguf "${MODEL_URL}"
+            echo "${MODEL_SHA256}  /tmp/models/tinyllama-q4_0.gguf" | sha256sum -c -
+
+      - run:
+          name: Fetch pinned llama.cpp ARM64 reference (optional)
+          command: |
+            set -euo pipefail
+            mkdir -p /tmp/llama
+            : > /tmp/llama_path
+            if curl -fsSL --retry 3 -o /tmp/llama/llama.tar.gz "${LLAMA_URL}" \
+               && echo "${LLAMA_SHA256}  /tmp/llama/llama.tar.gz" | sha256sum -c - >/dev/null \
+               && tar -xzf /tmp/llama/llama.tar.gz -C /tmp/llama; then
+              BIN=$(find /tmp/llama -type f -name llama-completion | head -n 1)
+              if [ -n "${BIN}" ] && "${BIN}" --version >/dev/null 2>&1; then
+                echo "${BIN}" > /tmp/llama_path
+              else
+                echo "::warning::Pinned llama.cpp ARM64 binary could not be executed; falling back to recorded-baseline self-regression check."
+              fi
+            else
+              echo "::warning::Pinned llama.cpp ARM64 download/checksum failed; falling back to recorded-baseline self-regression check."
+            fi
+
+      - run:
+          name: Run NEON inference benchmark vs llama.cpp (Linux ARM64)
+          command: |
+            set -euo pipefail
+            LLAMA_BIN="$(cat /tmp/llama_path)"
+            if [ -n "${LLAMA_BIN}" ]; then
+              python3 benchmarks/benchmark_guard.py \
+                --jxvgpu target/release/jxvgpu \
+                --model /tmp/models/tinyllama-q4_0.gguf \
+                --llama-completion "${LLAMA_BIN}" \
+                --baseline benchmarks/baselines.json \
+                --out-json benchmark-guard-arm64.json \
+                --out-md benchmark-guard-arm64.md
+            else
+              python3 benchmarks/benchmark_guard.py \
+                --jxvgpu target/release/jxvgpu \
+                --model /tmp/models/tinyllama-q4_0.gguf \
+                --baseline benchmarks/baselines.json \
+                --out-json benchmark-guard-arm64.json \
+                --out-md benchmark-guard-arm64.md
+            fi
+
+      - store_artifacts:
+          path: benchmark-guard-arm64.json
+
+      - store_artifacts:
+          path: benchmark-guard-arm64.md
+
+workflows:
+  arm64-neon:
+    jobs:
+      - linux-arm64-neon
