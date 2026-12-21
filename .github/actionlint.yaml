@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - runcloud-standard-2
+    - runcloud-standard-4
