@@ -43,12 +43,22 @@ jobs:
               sudo apt-get install -y -qq --no-install-recommends cmake python3
             fi
 
+      - restore_cache:
+          keys:
+            - v1-cargo-{{ checksum "Cargo.lock" }}
+            - v1-cargo-
+
       - run:
           name: Run Rust workspace unit, integration, stress & doc tests
           command: |
             set -euo pipefail
             . "$HOME/.cargo/env"
             cargo test --workspace
+
+      - restore_cache:
+          keys:
+            - v1-cmake-{{ checksum "CMakeLists.txt" }}
+            - v1-cmake-
 
       - run:
           name: Verify C++20 standalone CMake library and tests (Linux ARM64)
@@ -58,6 +68,11 @@ jobs:
             cmake --build build-cpp
             ctest --test-dir build-cpp --output-on-failure
 
+      - save_cache:
+          key: v1-cmake-{{ checksum "CMakeLists.txt" }}
+          paths:
+            - build-cpp
+
       - run:
           name: Build release CLI for NEON benchmark
           command: |
@@ -65,13 +80,33 @@ jobs:
             . "$HOME/.cargo/env"
             cargo build --release -p jxvgpu-cli
 
+      - save_cache:
+          key: v1-cargo-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry
+            - ~/.cargo/git
+            - target
+
+      - restore_cache:
+          keys:
+            - v1-model-tinyllama-q4_0-da3087fb14ae
+
       - run:
           name: Download pinned TinyLlama Q4_0 test model
           command: |
             set -euo pipefail
             mkdir -p /tmp/models
-            curl -fsSL --retry 3 -o /tmp/models/tinyllama-q4_0.gguf "${MODEL_URL}"
-            echo "${MODEL_SHA256}  /tmp/models/tinyllama-q4_0.gguf" | sha256sum -c -
+            if [ -f /tmp/models/tinyllama-q4_0.gguf ] && echo "${MODEL_SHA256}  /tmp/models/tinyllama-q4_0.gguf" | sha256sum -c -; then
+              echo "Using cached TinyLlama model."
+            else
+              curl -fsSL --retry 3 -o /tmp/models/tinyllama-q4_0.gguf "${MODEL_URL}"
+              echo "${MODEL_SHA256}  /tmp/models/tinyllama-q4_0.gguf" | sha256sum -c -
+            fi
+
+      - save_cache:
+          key: v1-model-tinyllama-q4_0-da3087fb14ae
+          paths:
+            - /tmp/models/tinyllama-q4_0.gguf
 
       - run:
           name: Fetch pinned llama.cpp ARM64 reference (optional)
