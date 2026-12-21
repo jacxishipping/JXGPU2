@@ -1,6 +1,6 @@
 # JX-VGPU — Production Readiness Assessment
 
-**Last Updated:** 2026-12-15  
+**Last Updated:** 2026-12-21  
 **Target Repository:** `https://github.com/jacxishipping/JXGPU`  
 **Verification Host:** Windows Server 2025 Datacenter (`x86_64`), Intel Xeon Platinum 8259CL @ 2.50 GHz (4P/8L cores, AVX2+FMA, F16C, AVX-512F/BW/DQ/VL), 31.54 GiB RAM, `rustc 1.100.1`, MSVC `19.52.37029.0`, Python `3.15.2`  
 **C++ Kernel ABI Version:** `0.8.0`  
@@ -15,7 +15,7 @@ All **7 Critical**, **14 High**, **10 Medium**, and **5 Low** engineering defect
 **Release Candidate Status:** **READY FOR EXTERNAL HARDWARE VALIDATION & RC TAGGING.**  
 **General Availability (`v1.0.0`) Blockers Remaining (External / Non-Local):**
 1. Live **two-physical-computer LAN cluster soak test** (single-host multi-process mTLS + failover verified locally; physical two-host NIC latency & firewall validation requires a second physical machine).
-2. Native **Linux ARM64 (`aarch64`) hardware CI run** to execute and benchmark `cpp/kernels/kernels_neon.cpp` on real ARM Silicon (implemented and wired via conditional compilation; current CI runners are `x86_64`).
+2. Native **Linux ARM64 (`aarch64`) hardware CI run** to execute and benchmark `cpp/kernels/kernels_neon.cpp` on real ARM Silicon. A `linux-arm64` CI job now runs `cargo test --workspace` and the C++20 CMake build plus `ctest` on the GitHub-hosted `ubuntu-24.04-arm` runner. Still needs external validation on ARM64 hardware: first green CI run of that job; real GGUF inference and NEON throughput benchmarks vs `llama.cpp`; the `vdotq_s32` dot-product fast path on ARMv8.2+ hardware; and Windows ARM64 (no CI job yet).
 3. **Production OS installers & signing keys** (portable ZIP/tar.gz + SHA-256 + Cargo.lock SBOM + GitHub Sigstore provenance are implemented; optional Windows Authenticode MSI and signed Linux `.deb`/`.rpm` packages require external signing certificates).
 
 ---
@@ -94,7 +94,7 @@ Per Section 5 of the production specification, JX-VGPU explicitly avoids claimin
 | External C++20 RAII SDK & Python 3 SDK verification | **PASS** | `test_cpp_sdk` + `bindings/python/test_jxvgpu.py` |
 | Portable release packaging + SHA-256 + Cargo.lock SBOM | **PASS** | `scripts/package-release.{ps1,sh}` + `.github/workflows/release.yml` Sigstore provenance |
 | Two-physical-computer LAN cluster soak test | **PENDING (External Hardware)** | See `docs/architecture/DISTRIBUTED_TWO_HOST_TESTING.md` |
-| Native Linux `aarch64` / Windows ARM64 hardware CI verification | **PENDING (External Hardware)** | `cpp/kernels/kernels_neon.cpp` implemented; requires ARM64 runner |
+| Native Linux `aarch64` / Windows ARM64 hardware CI verification | **PARTIAL (Linux ARM64 CI job added; first run pending)** | `linux-arm64` job on `ubuntu-24.04-arm` runs Rust tests + C++20 CMake build + `ctest`; NEON benchmarks, ARMv8.2+ dot-product path, and Windows ARM64 still need external hardware validation |
 | Signed OS-native installers (Windows MSI / Linux `.deb`) | **PENDING (Release Signing Keys)** | Requires external Authenticode / GPG signing keys |
 
 See [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md) for the granular 6-tier status classification of every subsystem.
