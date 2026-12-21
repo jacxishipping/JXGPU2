@@ -57,4 +57,35 @@ pwsh -NoLogo -NoProfile -File scripts/compare_llama_bench.ps1 -Models 'models\qw
 
 Because CPU inference on a shared host is bandwidth-bound and noisy, judge results by the interleaved paired medians across repeated invocations rather than a single absolute number.
 
+### 3.2 ARM64 NEON benchmark vs llama.cpp
+
+The `linux-arm64` CI job in `.github/workflows/ci.yml` runs the same
+`benchmarks/benchmark_guard.py` protocol on a native `aarch64` runner
+(`ubuntu-24.04-arm`) to measure the NEON kernels in
+`cpp/kernels/kernels_neon.cpp` against `llama.cpp`:
+
+- It builds the release CLI, downloads the pinned TinyLlama Q4_0 model (SHA-256 verified),
+  and tries to download the pinned, SHA-256-verified `llama.cpp b13435` Linux ARM64
+  `llama-completion` binary. If that binary is unavailable, only the recorded-baseline
+  self-regression floors run.
+- It runs `benchmark_guard.py` with the fixed protocol (prompt, 48 tokens, ctx 256,
+  2 threads, 5 interleaved runs) and uploads the JSON and Markdown reports as the
+  `benchmark-guard-arm64-report` artifact.
+- The JSON report records `selected_isa` and host details, so the run shows whether the
+  NEON path was selected on the ARM64 runner.
+
+For a manual run on real ARM64 hardware (for example a bare-metal ARM server or
+Apple/ARMv8.2+ machine with the `vdotq_s32` fast path), use the same commands:
+
+```bash
+cargo build --release -p jxvgpu-cli
+python3 benchmarks/benchmark_guard.py \
+  --jxvgpu target/release/jxvgpu \
+  --model /path/to/tinyllama-q4_0.gguf \
+  --llama-completion /path/to/llama-completion \
+  --baseline benchmarks/baselines.json \
+  --out-json benchmark-guard-arm64.json \
+  --out-md benchmark-guard-arm64.md
+```
+
 See [PERFORMANCE.md](PERFORMANCE.md) for the measured Phase 3–5 reference numbers recorded on the Xeon Platinum 8259CL host.

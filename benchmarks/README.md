@@ -87,6 +87,13 @@ warning and runs the guard without `--llama-completion`, falling back to the
 recorded-baseline/self-regression floors. Reports are uploaded as the
 `benchmark-guard-report` artifact.
 
+The `linux-arm64` job in `.github/workflows/ci.yml` runs the same guard on a native
+`aarch64` runner (`ubuntu-24.04-arm`) to measure the NEON kernels in
+`cpp/kernels/kernels_neon.cpp` against the pinned `llama.cpp b13435` Linux ARM64
+binary and TinyLlama Q4_0 model. If the ARM64 llama.cpp binary is unavailable it
+falls back to the recorded-baseline floors. Reports are uploaded as the
+`benchmark-guard-arm64-report` artifact. See `BENCHMARKING.md` section 3.2.
+
 ## Reference baseline
 
 Captured with this script on the 2-vCPU reference workspace (AMD EPYC 7V73X,
