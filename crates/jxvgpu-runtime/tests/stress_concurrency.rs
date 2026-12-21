@@ -79,31 +79,38 @@ fn stress_multi_device_create_destroy_quota_reclamation() {
     })
     .expect("init");
 
+    // Scale thread requests to the detected host thread budget so small machines
+    // (e.g. 2-core VMs) can create two devices without exceeding the global quota.
+    let host_threads = rt.device_manager().resource_usage().total_thread_budget;
+    let device_count = host_threads.min(2);
+    let threads_per_device = (host_threads / device_count).max(1);
+    let memory_per_device = 64 * 1024 * 1024u64;
+
     for cycle in 0..10 {
-        let d0 = rt
-            .create_device(
-                DeviceConfig::cpu()
-                    .with_label(format!("cycle-{cycle}-a"))
-                    .with_max_threads(2)
-                    .with_memory_budget_bytes(64 * 1024 * 1024),
-            )
-            .expect("create d0");
-        let d1 = rt
-            .create_device(
-                DeviceConfig::cpu()
-                    .with_label(format!("cycle-{cycle}-b"))
-                    .with_max_threads(2)
-                    .with_memory_budget_bytes(64 * 1024 * 1024),
-            )
-            .expect("create d1");
+        let mut ids = Vec::with_capacity(device_count);
+        for idx in 0..device_count {
+            let id = rt
+                .create_device(
+                    DeviceConfig::cpu()
+                        .with_label(format!("cycle-{cycle}-{idx}"))
+                        .with_max_threads(threads_per_device)
+                        .with_memory_budget_bytes(memory_per_device),
+                )
+                .expect("create device");
+            ids.push(id);
+        }
 
         let usage = rt.device_manager().resource_usage();
-        assert_eq!(usage.active_devices, 2);
-        assert_eq!(usage.committed_threads, 4);
-        assert_eq!(usage.committed_memory_bytes, 128 * 1024 * 1024);
+        assert_eq!(usage.active_devices, device_count);
+        assert_eq!(usage.committed_threads, threads_per_device * device_count);
+        assert_eq!(
+            usage.committed_memory_bytes,
+            memory_per_device * device_count as u64
+        );
 
-        rt.destroy_device(&d0).expect("destroy d0");
-        rt.destroy_device(&d1).expect("destroy d1");
+        for id in &ids {
+            rt.destroy_device(id).expect("destroy device");
+        }
 
         let post = rt.device_manager().resource_usage();
         assert_eq!(post.active_devices, 0);
