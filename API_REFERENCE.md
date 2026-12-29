@@ -116,11 +116,23 @@ with jxvgpu.Device(max_threads=4) as dev:
 | `jxvgpu monitor [--samples N] [--interval-ms MS] [--json]` | Real-time OS CPU utilization, RAM, worker pool, and device monitor |
 | `jxvgpu config show` | Show active configuration and derived resource budgets |
 | `jxvgpu config set <KEY> <VALUE>` | Validate and persist configuration to `~/.jxvgpu/config.json` |
+| `jxvgpu serve --model FILE.gguf [--host ADDR] [--threads N] [--ctx N]` | Load one GGUF model and serve local OpenAI/llama.cpp-compatible JSON endpoints |
 | `jxvgpu server init-pki [--out-dir DIR] [--coordinator-sans SANS]` | Generate persisted Cluster CA + coordinator + worker PEM mTLS certificates |
 | `jxvgpu server start [--bind ADDR] [--pki-dir DIR] [--local-workers N]` | Start the mTLS Master Coordinator server |
 | `jxvgpu server status` | Display distributed coordinator protocol & security status |
 | `jxvgpu worker status` | Display local worker node hardware readiness & quotas |
 | `jxvgpu worker join --coordinator ADDR --worker-id ID --pki-dir DIR` | Connect a remote CPU machine to a Coordinator over mTLS |
+
+### Local HTTP Model API
+
+`jxvgpu serve --model model.gguf --host 127.0.0.1:8080` exposes:
+
+- `GET /health`
+- `GET /v1/models`
+- `POST /v1/completions`
+- `POST /v1/chat/completions`
+
+The completion endpoints accept `prompt`, `messages`, `max_tokens`, `temperature`, `top_k`, `top_p`, and `seed`. Streaming (`"stream": true`) is currently rejected; use non-streaming JSON responses.
 
 ---
 

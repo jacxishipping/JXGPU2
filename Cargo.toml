@@ -52,6 +52,7 @@ jxvgpu-tensor = { path = "crates/jxvgpu-tensor" }
 jxvgpu-ai = { path = "crates/jxvgpu-ai" }
 jxvgpu-monitor = { path = "crates/jxvgpu-monitor" }
 jxvgpu-runtime = { path = "crates/jxvgpu-runtime" }
+jxvgpu-api = { path = "crates/jxvgpu-api" }
 jxvgpu-dist-protocol = { path = "distributed/protocol" }
 jxvgpu-dist-transport = { path = "distributed/transport" }
 jxvgpu-dist-worker = { path = "distributed/worker" }

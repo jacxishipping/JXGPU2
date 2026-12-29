@@ -650,6 +650,13 @@ impl SimdDispatcher {
             && self.detected_simd.avx512_bw
     }
 
+    /// Host can run the 256-bit AVX2 kernels over packed rows-in-lanes Q4_0 weights. Limited to
+    /// hosts whose selected tier is AVX2: AVX-512 hosts keep their existing VNNI-packed or FP32
+    /// batched paths.
+    pub fn supports_avx2_packed_q4_0(&self) -> bool {
+        self.selected_isa == SimdTier::Avx2Fma && self.has_f16c
+    }
+
     /// Dispatches packed-layout Q5_0 x ActQ8_0 GEMV (VNNI `vpdpbusd`).
     pub fn dispatch_matvec_q5_0_q8_0_vnni_packed(
         &self,
@@ -825,17 +832,22 @@ impl SimdDispatcher {
         )
     }
 
-    /// Dispatches packed-layout Q4_0 x ActQ8_0 GEMV (VNNI `vpdpbusd`).
+    /// Dispatches packed-layout Q4_0 x ActQ8_0 GEMV (VNNI `vpdpbusd`, or 256-bit AVX2 on
+    /// AVX2-tier hosts).
     pub fn dispatch_matvec_q4_0_q8_0_vnni_packed(
         &self,
         w_packed: &[u8],
         qx: &[jxvgpu_core::ActQ8_0Block],
         out: &mut [f32],
     ) -> JxResult<()> {
+        if self.supports_avx2_packed_q4_0() {
+            return CppKernelBridge::matvec_q4_0_q8_0_avx2_packed(w_packed, qx, out);
+        }
         CppKernelBridge::matvec_q4_0_q8_0_avx512_vnni_packed(w_packed, qx, out)
     }
 
-    /// Dispatches packed-layout Q4_0 x ActQ8_0 batched GEMM (VNNI `vpdpbusd`).
+    /// Dispatches packed-layout Q4_0 x ActQ8_0 batched GEMM (VNNI `vpdpbusd`, or 256-bit AVX2
+    /// on AVX2-tier hosts).
     pub fn dispatch_matmul_q4_0_q8_0_vnni_packed(
         &self,
         w_packed: &[u8],
@@ -845,6 +857,11 @@ impl SimdDispatcher {
         out_rows: usize,
         in_cols: usize,
     ) -> JxResult<()> {
+        if self.supports_avx2_packed_q4_0() {
+            return CppKernelBridge::matmul_q4_0_q8_0_avx2_packed(
+                w_packed, qx, out, seq_len, out_rows, in_cols,
+            );
+        }
         CppKernelBridge::matmul_q4_0_q8_0_avx512_vnni_packed(
             w_packed, qx, out, seq_len, out_rows, in_cols,
         )

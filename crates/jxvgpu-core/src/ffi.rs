@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{JxError, JxResult};
 
 pub const EXPECTED_ABI_MAJOR: u32 = 0;
-pub const EXPECTED_ABI_MINOR: u32 = 12;
+pub const EXPECTED_ABI_MINOR: u32 = 13;
 
 /// Quantized-activation Q8_0 block matching `jxvgpu_act_q8_0_block_t` (40 bytes, ABI 0.9.0).
 #[repr(C)]
@@ -734,6 +734,24 @@ extern "C" {
         out: *mut f32,
         out_rows: usize,
         blocks_per_row: usize,
+    ) -> i32;
+
+    // ABI 0.13.0 AVX2 packed rows-in-lanes Q4_0 kernels (same layout as the VNNI packed kernels)
+    fn jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_0_q8_0_avx2_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
     ) -> i32;
 
     fn jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed(
@@ -4354,6 +4372,33 @@ impl CppKernelBridge {
         ) -> i32,
     ) -> JxResult<()> {
         Self::ensure_avx512f_vnni()?;
+        Self::run_matvec_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            bytes_per_block,
+            superblock,
+            name,
+            kernel,
+        )
+    }
+
+    /// Shared packed GEMV call; the caller has already verified the kernel's ISA requirements.
+    fn run_matvec_packed_unchecked_isa(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        bytes_per_block: usize,
+        superblock: bool,
+        name: &str,
+        kernel: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_0Block,
+            *mut f32,
+            usize,
+            usize,
+        ) -> i32,
+    ) -> JxResult<()> {
         let in_cols = qx.len().saturating_mul(32);
         let blocks = Self::check_packed_matvec(
             w_packed.len(),
@@ -4398,6 +4443,42 @@ impl CppKernelBridge {
         ) -> i32,
     ) -> JxResult<()> {
         Self::ensure_avx512f_vnni()?;
+        Self::run_matmul_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            bytes_per_block,
+            superblock,
+            name,
+            kernel,
+        )
+    }
+
+    /// Shared packed GEMM call; the caller has already verified the kernel's ISA requirements.
+    #[allow(clippy::too_many_arguments)]
+    fn run_matmul_packed_unchecked_isa(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+        bytes_per_block: usize,
+        superblock: bool,
+        name: &str,
+        kernel: unsafe extern "C" fn(
+            *const core::ffi::c_void,
+            *const ActQ8_0Block,
+            *mut f32,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) -> i32,
+    ) -> JxResult<()> {
         let blocks = Self::check_packed_matvec(
             w_packed.len(),
             in_cols / 32,
@@ -4432,6 +4513,49 @@ impl CppKernelBridge {
             )
         };
         map_status(st, name)
+    }
+
+    /// `Q4_0 × ActQ8_0` GEMV over packed rows-in-lanes weights using 256-bit AVX2
+    /// (`into_vnni_packed` layout; no AVX-512 required).
+    pub fn matvec_q4_0_q8_0_avx2_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        Self::run_matvec_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            18,
+            false,
+            "matvec_q4_0_q8_0_avx2_packed",
+            jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed,
+        )
+    }
+
+    /// `Q4_0 × ActQ8_0` batched GEMM over packed rows-in-lanes weights using 256-bit AVX2.
+    pub fn matmul_q4_0_q8_0_avx2_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::ensure_avx2_fma_f16c()?;
+        Self::run_matmul_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            18,
+            false,
+            "matmul_q4_0_q8_0_avx2_packed",
+            jxvgpu_kernel_matmul_q4_0_q8_0_avx2_packed,
+        )
     }
 
     /// `Q4_0 × ActQ8_0` GEMV over VNNI-packed weights (`into_vnni_packed` layout).

@@ -1336,7 +1336,7 @@ int main() {
         ) -> int {
             (void)fn_matmul_neon;
             const size_t in_dim = act_blocks_per_vec * 32;
-            for (size_t seq : {size_t(1), size_t(2), size_t(4), size_t(5)}) {
+            for (size_t seq : {size_t(1), size_t(2), size_t(3), size_t(4), size_t(5), size_t(6), size_t(7), size_t(8)}) {
                 std::vector<float> x_batch(seq * in_dim);
                 for (size_t i = 0; i < x_batch.size(); ++i) {
                     x_batch[i] = static_cast<float>(static_cast<int>((i * 17 + seq * 7) % 37) - 18) * 0.04f;
@@ -1440,6 +1440,90 @@ int main() {
         }
         if (verify_batched_q8_0("matmul_q4_0_q8_0", w_q4_0.data(), B_ROWS, B_BPR32, B_BPR32,
                 jxvgpu_kernel_matvec_q4_0_q8_0_scalar, jxvgpu_kernel_matmul_q4_0_q8_0_scalar, jxvgpu_kernel_matmul_q4_0_q8_0_avx2, jxvgpu_kernel_matmul_q4_0_q8_0_neon) != 0) return 1;
+
+        // ABI 0.13.0: AVX2 packed rows-in-lanes Q4_0 kernels vs the scalar raw-layout reference.
+        if (cpu.avx2_fma && cpu.f16c) {
+            constexpr size_t P_ROWS = 48; // three 16-row groups
+            constexpr size_t P_BPR = 5;
+            constexpr int LANE_ROW[16] = {0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15};
+            std::vector<uint8_t> raw(P_ROWS * P_BPR * 18, 0);
+            for (size_t ri = 0; ri < P_ROWS; ++ri) {
+                for (size_t bi = 0; bi < P_BPR; ++bi) {
+                    uint8_t* blk = raw.data() + (ri * P_BPR + bi) * 18;
+                    blk[0] = static_cast<uint8_t>((ri * 5 + bi * 3) & 0x7Fu);
+                    blk[1] = 0x34; // 0.25 .. 0.28
+                    for (size_t j = 0; j < 16; ++j) blk[2 + j] = static_cast<uint8_t>((ri * 29 + bi * 13 + j * 37 + 5) & 0xFFu);
+                }
+            }
+            // Extreme weights and activations exercise the int16 block accumulator bound.
+            for (size_t j = 0; j < 16; ++j) raw[2 + j] = 0xFF;
+            std::vector<uint8_t> packed(raw.size(), 0);
+            for (size_t rg = 0; rg < P_ROWS / 16; ++rg) {
+                for (size_t bi = 0; bi < P_BPR; ++bi) {
+                    uint8_t* dst = packed.data() + (rg * P_BPR + bi) * 288;
+                    for (size_t lane = 0; lane < 16; ++lane) {
+                        const uint8_t* src = raw.data() + ((rg * 16 + LANE_ROW[lane]) * P_BPR + bi) * 18;
+                        dst[256 + lane * 2] = src[0];
+                        dst[256 + lane * 2 + 1] = src[1];
+                    }
+                    for (size_t r = 0; r < 16; ++r) {
+                        const uint8_t* qs = raw.data() + ((rg * 16 + r) * P_BPR + bi) * 18 + 2;
+                        for (size_t c = 0; c < 4; ++c) {
+                            dst[c * 32 + r * 2] = static_cast<uint8_t>((qs[4 * c] & 0x0F) | ((qs[4 * c + 1] & 0x0F) << 4));
+                            dst[c * 32 + r * 2 + 1] = static_cast<uint8_t>((qs[4 * c + 2] & 0x0F) | ((qs[4 * c + 3] & 0x0F) << 4));
+                            dst[(c + 4) * 32 + r * 2] = static_cast<uint8_t>((qs[4 * c] >> 4) | (qs[4 * c + 1] & 0xF0));
+                            dst[(c + 4) * 32 + r * 2 + 1] = static_cast<uint8_t>((qs[4 * c + 2] >> 4) | (qs[4 * c + 3] & 0xF0));
+                        }
+                    }
+                }
+            }
+            for (size_t seq = 1; seq <= 9; ++seq) {
+                std::vector<float> xb(seq * P_BPR * 32);
+                for (size_t i = 0; i < xb.size(); ++i) {
+                    xb[i] = static_cast<float>(static_cast<int>((i * 23 + seq * 11) % 41) - 20) * 0.05f;
+                }
+                for (size_t i = 0; i < 32; ++i) xb[i] = -1.0f; // saturated first block
+                std::vector<jxvgpu_act_q8_0_block_t> qb(seq * P_BPR);
+                if (jxvgpu_quantize_act_q8_0_f32_scalar(xb.data(), qb.data(), qb.size()) != JXVGPU_STATUS_OK) {
+                    return fail("packed q4_0 quantize failed");
+                }
+                const size_t stride = P_ROWS + 5;
+                constexpr float SENTINEL = -321.5f;
+                std::vector<float> ref(seq * stride, SENTINEL);
+                std::vector<float> got(seq * stride, SENTINEL);
+                if (jxvgpu_kernel_matmul_q4_0_q8_0_scalar(raw.data(), qb.data(), ref.data(), seq, P_ROWS, P_BPR, stride) != JXVGPU_STATUS_OK ||
+                    jxvgpu_kernel_matmul_q4_0_q8_0_avx2_packed(packed.data(), qb.data(), got.data(), seq, P_ROWS, P_BPR, stride) != JXVGPU_STATUS_OK) {
+                    return fail("matmul_q4_0_q8_0_avx2_packed failed");
+                }
+                for (size_t si = 0; si < seq; ++si) {
+                    for (size_t ri = 0; ri < P_ROWS; ++ri) {
+                        if (std::fabs(ref[si * stride + ri] - got[si * stride + ri]) > 3e-3f) {
+                            return fail("matmul_q4_0_q8_0_avx2_packed mismatch vs scalar");
+                        }
+                    }
+                    for (size_t pi = P_ROWS; pi < stride; ++pi) {
+                        if (got[si * stride + pi] != SENTINEL) return fail("matmul_q4_0_q8_0_avx2_packed wrote padding");
+                    }
+                }
+                if (seq == 1) {
+                    std::vector<float> vec(P_ROWS, 0.0f);
+                    if (jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed(packed.data(), qb.data(), vec.data(), P_ROWS, P_BPR) != JXVGPU_STATUS_OK) {
+                        return fail("matvec_q4_0_q8_0_avx2_packed failed");
+                    }
+                    for (size_t ri = 0; ri < P_ROWS; ++ri) {
+                        if (std::fabs(ref[ri] - vec[ri]) > 3e-3f) return fail("matvec_q4_0_q8_0_avx2_packed mismatch vs scalar");
+                    }
+                }
+            }
+            jxvgpu_act_q8_0_block_t dummy_qx[P_BPR] = {};
+            float dummy_out[P_ROWS] = {};
+            if (jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed(packed.data(), dummy_qx, dummy_out, P_ROWS - 1, P_BPR) != JXVGPU_STATUS_INVALID_ARG ||
+                jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed(nullptr, dummy_qx, dummy_out, P_ROWS, P_BPR) != JXVGPU_STATUS_INVALID_ARG ||
+                jxvgpu_kernel_matmul_q4_0_q8_0_avx2_packed(packed.data(), dummy_qx, dummy_out, 1, P_ROWS, P_BPR, P_ROWS - 1) != JXVGPU_STATUS_INVALID_ARG ||
+                jxvgpu_kernel_matmul_q4_0_q8_0_avx2_packed(packed.data(), dummy_qx, dummy_out, 0, P_ROWS, P_BPR, P_ROWS) != JXVGPU_STATUS_OK) {
+                return fail("avx2 packed q4_0 argument validation failed");
+            }
+        }
 
         // Q8_0 (34B/32)
         std::vector<uint8_t> w_q8_0(B_ROWS * B_BPR32 * 34, 0);

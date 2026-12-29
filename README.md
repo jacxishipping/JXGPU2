@@ -83,6 +83,7 @@ cargo run -p jxvgpu-cli -- device list
 cargo run -p jxvgpu-cli -- device info
 cargo run -p jxvgpu-cli -- memory status
 cargo run -p jxvgpu-cli -- kernel list
+cargo run -p jxvgpu-cli -- serve --model model.gguf --host 127.0.0.1:8080
 cargo run --release -p jxvgpu-cli -- benchmark
 cargo run --release -p jxvgpu-cli -- benchmark matmul --dim 512
 cargo run -p jxvgpu-cli -- config show

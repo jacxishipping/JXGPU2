@@ -731,7 +731,7 @@ impl QuantizedWeightMatrix {
                     let pout = SendMutPtr(out.as_mut_ptr());
                     let disp = dispatcher.clone();
 
-                    return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                    return exec.parallel_for_dynamic(out_f, chunk, move |o_start, o_end| {
                         let rows = o_end - o_start;
                         // SAFETY: weights and qx outlive `parallel_for`; output rows are disjoint.
                         let w_chunk = unsafe {
@@ -758,7 +758,7 @@ impl QuantizedWeightMatrix {
                 let pout = SendMutPtr(out.as_mut_ptr());
                 let disp = dispatcher.clone();
 
-                return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                return exec.parallel_for_dynamic(out_f, chunk, move |o_start, o_end| {
                     let rows = o_end - o_start;
                     // SAFETY: weights/qx outlive `parallel_for`; output column ranges are disjoint.
                     let w_chunk = unsafe {
@@ -826,7 +826,7 @@ impl QuantizedWeightMatrix {
                     let pout = SendMutPtr(out.as_mut_ptr());
                     let disp = dispatcher.clone();
 
-                    return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                    return exec.parallel_for_dynamic(out_f, chunk, move |o_start, o_end| {
                         let rows = o_end - o_start;
                         // SAFETY: `all_bytes`, `qx_slice`, and `out` outlive `parallel_for` (which joins all chunks).
                         let stride = if packed_stride {
@@ -871,7 +871,7 @@ impl QuantizedWeightMatrix {
                 let pout = SendMutPtr(out.as_mut_ptr());
                 let disp = dispatcher.clone();
 
-                return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                return exec.parallel_for_dynamic(out_f, chunk, move |o_start, o_end| {
                     let rows = o_end - o_start;
                     // SAFETY: `all_bytes` and `qx_slice` outlive `parallel_for`; output column slices `[o_start..o_end)` are disjoint.
                     let stride = if packed_stride {
@@ -928,7 +928,7 @@ impl QuantizedWeightMatrix {
             let pout = SendMutPtr(out.as_mut_ptr());
             let disp = dispatcher.clone();
 
-            exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+            exec.parallel_for_dynamic(out_f, chunk, move |o_start, o_end| {
                 let rows = o_end - o_start;
                 // SAFETY: `all_bytes` is read-only; chunk `[o_start..o_end)` spans `rows * row_bytes`.
                 let w_chunk = unsafe {
@@ -1154,7 +1154,7 @@ impl QuantizedWeightMatrix {
                 let rbv = wv.row_bytes;
                 let disp = dispatcher.clone();
 
-                return exec.parallel_for(total_rows, chunk, move |g_start, g_end| {
+                return exec.parallel_for_dynamic(total_rows, chunk, move |g_start, g_end| {
                     // SAFETY: qx, weights, and disjoint output ranges outlive `parallel_for`.
                     let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
                     if g_start < q_rows {
@@ -1281,7 +1281,7 @@ impl QuantizedWeightMatrix {
             };
             let disp = dispatcher.clone();
 
-            exec.parallel_for(total_rows, chunk, move |g_start, g_end| {
+            exec.parallel_for_dynamic(total_rows, chunk, move |g_start, g_end| {
                 // SAFETY: `qx_slice`, weights, and disjoint output ranges outlive `parallel_for`.
                 let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
                 if g_start < q_rows {
@@ -1398,7 +1398,7 @@ impl QuantizedWeightMatrix {
                 let rbu = w_up.row_bytes;
                 let disp = dispatcher.clone();
 
-                return exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+                return exec.parallel_for_dynamic(out_f, chunk, move |o_start, o_end| {
                     let rows = o_end - o_start;
                     // SAFETY: Disjoint row slices across workers; joined before return.
                     let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
@@ -1494,7 +1494,7 @@ impl QuantizedWeightMatrix {
             };
             let disp = dispatcher.clone();
 
-            exec.parallel_for(out_f, chunk, move |o_start, o_end| {
+            exec.parallel_for_dynamic(out_f, chunk, move |o_start, o_end| {
                 let rows = o_end - o_start;
                 // SAFETY: Disjoint row slices `[o_start..o_end)` across workers; joined before return.
                 let qx_ref = unsafe { std::slice::from_raw_parts(pqx.get(), num_blocks) };
@@ -1555,6 +1555,13 @@ impl QuantizedWeightMatrix {
             WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
         )
     }
+}
+
+/// Whether `dispatcher` has matmul kernels for the packed rows-in-lanes layout of `format`.
+/// AVX-512 VNNI hosts cover every packable format; AVX2-tier hosts cover packed `Q4_0`.
+pub(crate) fn packed_layout_supported(format: WeightFormat, dispatcher: &SimdDispatcher) -> bool {
+    dispatcher.supports_vnni_packed()
+        || (matches!(format, WeightFormat::Q4_0) && dispatcher.supports_avx2_packed_q4_0())
 }
 
 /// Byte size of the VNNI packed layout for `format`, or `None` when the format/dimensions are
@@ -1647,11 +1654,17 @@ fn packed_row_stride(fmt: WeightFormat, row_bytes: usize) -> usize {
     }
 }
 
-/// Splits `total_rows` across workers; packed rows-in-lanes weights group 16 rows per block, so
-/// packed paths round chunk boundaries up to a multiple of 16.
+/// Grains of work each thread claims per matmul. Several small grains per worker keep the
+/// threads balanced when one of them is preempted or shares a physical core.
+const GRAINS_PER_WORKER: usize = 8;
+
+/// Rows per dynamically claimed `parallel_for_dynamic` grain. Packed rows-in-lanes weights group
+/// 16 rows per block, so packed paths round grain boundaries up to a multiple of 16.
 #[inline]
 fn row_chunk(total_rows: usize, num_workers: usize, vnni_packed: bool) -> usize {
-    let base = total_rows.div_ceil(num_workers.max(1)).max(32);
+    let base = total_rows
+        .div_ceil(num_workers.max(1) * GRAINS_PER_WORKER)
+        .max(32);
     if vnni_packed {
         base.next_multiple_of(16)
     } else {
@@ -3413,7 +3426,7 @@ mod tests {
     fn vnni_packed_q4_0_matches_plain_layout_and_dequantizes() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
-        if !disp.supports_vnni_packed() {
+        if !packed_layout_supported(WeightFormat::Q4_0, &disp) {
             return;
         }
         // 32 output rows (two 16-row groups) x 64 inputs (two 32-weight blocks).
