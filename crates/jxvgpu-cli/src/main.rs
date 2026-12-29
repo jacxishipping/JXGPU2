@@ -1,9 +1,13 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use jxvgpu_api::JxVgpu;
 use jxvgpu_core::{detect_cpu_capabilities, RuntimeConfig};
+use jxvgpu_device::DeviceConfig;
 use jxvgpu_dist_coordinator::{ClusterCoordinator, CoordinatorConfig};
 use jxvgpu_dist_transport::{
     build_mtls_client_config, build_mtls_server_config, ClusterPki, WorkerIdentityKey,
@@ -98,6 +102,21 @@ enum Commands {
         /// Maximum draft tokens for greedy prompt-lookup speculative decoding (0 = disabled; default: 0)
         #[arg(long, default_value_t = 0)]
         speculative_tokens: usize,
+    },
+    /// Serve a loaded GGUF model over a llama.cpp-compatible local HTTP API
+    Serve {
+        /// Path to a real `.gguf` model file
+        #[arg(long)]
+        model: std::path::PathBuf,
+        /// HTTP bind address
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        host: String,
+        /// Optional CPU worker thread count
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Optional context length cap
+        #[arg(long)]
+        ctx: Option<usize>,
     },
     /// Stream live CPU, host RAM, worker pool, and virtual device telemetry
     Monitor {
@@ -353,6 +372,315 @@ enum WorkerCommands {
         #[arg(long, default_value_t = 0)]
         max_threads: usize,
     },
+}
+
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: serde_json::Value,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+
+    let mut raw = Vec::new();
+    let mut header_end = None;
+    let mut buf = [0u8; 4096];
+    while header_end.is_none() {
+        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("client closed before sending an HTTP request".into());
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos + 4);
+        }
+        if raw.len() > 1024 * 1024 {
+            return Err("HTTP request headers exceed 1 MiB".into());
+        }
+    }
+
+    let header_end = header_end.expect("HTTP header terminator");
+    let header_text = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| "HTTP request headers are not UTF-8".to_string())?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().ok_or("missing HTTP request line")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or("missing HTTP method")?.to_string();
+    let path = parts.next().ok_or("missing HTTP path")?.to_string();
+
+    let content_length = lines
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .filter_map(|(_, value)| value.trim().parse::<usize>().ok())
+        .next()
+        .unwrap_or(0);
+
+    while raw.len() < header_end + content_length {
+        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("client closed before sending the HTTP body".into());
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if raw.len() > 16 * 1024 * 1024 {
+            return Err("HTTP request body exceeds 16 MiB".into());
+        }
+    }
+
+    let body = if content_length == 0 {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&raw[header_end..header_end + content_length])
+            .map_err(|e| format!("invalid JSON request body: {e}"))?
+    };
+
+    Ok(HttpRequest { method, path, body })
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &serde_json::Value,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .and_then(|_| stream.write_all(&payload))
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())
+}
+
+fn json_error(status: &str, message: impl Into<String>) -> (String, serde_json::Value) {
+    (
+        status.to_string(),
+        serde_json::json!({
+            "error": {
+                "message": message.into(),
+                "type": "invalid_request_error",
+            }
+        }),
+    )
+}
+
+fn request_prompt(body: &serde_json::Value) -> Result<String, String> {
+    if let Some(prompt) = body.get("prompt").and_then(|v| v.as_str()) {
+        return Ok(prompt.to_string());
+    }
+
+    let messages = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing prompt or messages field".to_string())?;
+    let mut prompt = String::new();
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user");
+        let content = message
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "each chat message must contain string content".to_string())?;
+        if !prompt.is_empty() {
+            prompt.push('\n');
+        }
+        prompt.push_str(role);
+        prompt.push_str(": ");
+        prompt.push_str(content);
+    }
+    prompt.push_str("\nassistant:");
+    if prompt.len() == "assistant:".len() {
+        return Err("chat messages cannot be empty".into());
+    }
+    Ok(prompt)
+}
+
+fn serve_http_model(
+    model: std::path::PathBuf,
+    bind: String,
+    threads: Option<usize>,
+    ctx: Option<usize>,
+) -> Result<(), String> {
+    let host = JxVgpu::discover_host().map_err(|e| e.to_string())?;
+    let mut device_config = DeviceConfig::cpu().with_label("JX-VGPU HTTP Server");
+    if let Some(threads) = threads {
+        device_config = device_config.with_max_threads(threads.clamp(1, host.logical_cores.max(1)));
+    }
+    let device = JxVgpu::create_device(device_config).map_err(|e| e.to_string())?;
+    let model_handle = device
+        .load_gguf_model(&model, ctx)
+        .map_err(|e| e.to_string())?;
+    let model_name = model
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("jxvgpu-model")
+        .to_string();
+
+    let listener = TcpListener::bind(&bind).map_err(|e| format!("failed to bind {bind}: {e}"))?;
+    println!("JX-VGPU HTTP API listening on http://{bind}");
+    println!("Loaded model: {}", model.display());
+    println!("Endpoints: /health, /v1/models, /v1/completions, /v1/chat/completions");
+
+    for connection in listener.incoming() {
+        let mut stream = match connection {
+            Ok(stream) => stream,
+            Err(_) => continue,
+        };
+
+        let request = match read_http_request(&mut stream) {
+            Ok(request) => request,
+            Err(message) => {
+                let (_, body) = json_error("400 Bad Request", message);
+                let _ = write_http_response(&mut stream, "400 Bad Request", &body);
+                continue;
+            }
+        };
+
+        let path = request.path.split('?').next().unwrap_or(&request.path);
+        let (status, body) = if request.method == "GET" && path == "/health" {
+            (
+                "200 OK".to_string(),
+                serde_json::json!({
+                    "status": "ok",
+                    "model": model_name,
+                }),
+            )
+        } else if request.method == "GET" && path == "/v1/models" {
+            (
+                "200 OK".to_string(),
+                serde_json::json!({
+                    "object": "list",
+                    "data": [{
+                        "id": model_name,
+                        "object": "model",
+                        "owned_by": "jxvgpu",
+                    }],
+                }),
+            )
+        } else if request.method == "POST"
+            && (path == "/v1/completions" || path == "/v1/chat/completions")
+        {
+            match request_prompt(&request.body) {
+                Ok(prompt) => {
+                    let max_tokens = request
+                        .body
+                        .get("max_tokens")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                        .unwrap_or(128)
+                        .clamp(1, 4096);
+                    let temperature = request
+                        .body
+                        .get("temperature")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or(0.0);
+                    let top_p = request
+                        .body
+                        .get("top_p")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or(0.95);
+                    let top_k = request
+                        .body
+                        .get("top_k")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                        .unwrap_or(40);
+                    let seed = request
+                        .body
+                        .get("seed")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(42);
+
+                    if request
+                        .body
+                        .get("stream")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        json_error("400 Bad Request", "stream=true is not supported yet")
+                    } else {
+                        let cfg = GenerationConfig {
+                            max_new_tokens: max_tokens,
+                            temperature,
+                            top_k,
+                            top_p,
+                            repetition_penalty: 1.0,
+                            repetition_last_n: 64,
+                            seed,
+                            eos_token_id: None,
+                            stop_on_eos: true,
+                            speculative_draft_tokens: 0,
+                        };
+                        match model_handle.generate_text(&prompt, &cfg) {
+                            Ok(result) => {
+                                if path == "/v1/chat/completions" {
+                                    (
+                                        "200 OK".to_string(),
+                                        serde_json::json!({
+                                            "id": "chatcmpl-jxvgpu",
+                                            "object": "chat.completion",
+                                            "model": model_name,
+                                            "choices": [{
+                                                "index": 0,
+                                                "message": {
+                                                    "role": "assistant",
+                                                    "content": result.generated_text,
+                                                },
+                                                "finish_reason": if result.raw.stopped_on_eos { "stop" } else { "length" },
+                                            }],
+                                            "usage": {
+                                                "prompt_tokens": result.raw.prompt_tokens.len(),
+                                                "completion_tokens": result.raw.generated_tokens.len(),
+                                                "total_tokens": result.raw.prompt_tokens.len() + result.raw.generated_tokens.len(),
+                                            }
+                                        }),
+                                    )
+                                } else {
+                                    (
+                                        "200 OK".to_string(),
+                                        serde_json::json!({
+                                            "id": "cmpl-jxvgpu",
+                                            "object": "text_completion",
+                                            "model": model_name,
+                                            "choices": [{
+                                                "index": 0,
+                                                "text": result.generated_text,
+                                                "finish_reason": if result.raw.stopped_on_eos { "stop" } else { "length" },
+                                            }],
+                                            "usage": {
+                                                "prompt_tokens": result.raw.prompt_tokens.len(),
+                                                "completion_tokens": result.raw.generated_tokens.len(),
+                                                "total_tokens": result.raw.prompt_tokens.len() + result.raw.generated_tokens.len(),
+                                            }
+                                        }),
+                                    )
+                                }
+                            }
+                            Err(error) => {
+                                json_error("500 Internal Server Error", error.to_string())
+                            }
+                        }
+                    }
+                }
+                Err(message) => json_error("400 Bad Request", message),
+            }
+        } else {
+            json_error("404 Not Found", "endpoint not found")
+        };
+
+        let _ = write_http_response(&mut stream, &status, &body);
+    }
+
+    Ok(())
 }
 
 fn format_gib(bytes: u64) -> String {
@@ -1048,6 +1376,12 @@ fn run(cli: Cli) -> Result<bool, String> {
             }
             Ok(true)
         }
+        Commands::Serve {
+            model,
+            host,
+            threads,
+            ctx,
+        } => serve_http_model(model, host, threads, ctx).map(|_| true),
         Commands::Monitor {
             samples,
             interval_ms,
@@ -1591,6 +1925,33 @@ mod tests {
             let ok = run(cli).unwrap_or_else(|e| panic!("command {args:?} failed: {e}"));
             assert!(ok, "command {args:?} returned Ok(false)");
         }
+    }
+
+    #[test]
+    fn http_chat_prompt_and_serve_parse() {
+        let body = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "Be concise"},
+                {"role": "user", "content": "Hello"}
+            ]
+        });
+        let prompt = request_prompt(&body).expect("chat prompt");
+        assert_eq!(prompt, "system: Be concise\nuser: Hello\nassistant:");
+
+        let cli = Cli::try_parse_from([
+            "jxvgpu",
+            "serve",
+            "--model",
+            "model.gguf",
+            "--host",
+            "127.0.0.1:8081",
+            "--threads",
+            "4",
+            "--ctx",
+            "2048",
+        ])
+        .expect("parse serve");
+        assert!(matches!(cli.command, Commands::Serve { .. }));
     }
 
     #[test]

@@ -321,6 +321,7 @@ name = "jxvgpu-cli"
 version = "0.2.0-rc.9"
 dependencies = [
  "clap",
+ "jxvgpu-api",
  "jxvgpu-core",
  "jxvgpu-device",
  "jxvgpu-dist-coordinator",
