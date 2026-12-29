@@ -658,6 +658,35 @@ impl SimdDispatcher {
         self.selected_isa == SimdTier::Avx2Fma && self.has_f16c
     }
 
+    /// Host runs the AArch64 packed Q4_K x ActQ8_K layout (rows in lanes, SDOT by element).
+    pub fn supports_neon_packed_q4_k(&self) -> bool {
+        self.supports_neon_packed_q4_0() && self.supports_q8_k_gemv()
+    }
+
+    /// Dispatches packed-layout Q4_K x ActQ8_K GEMV (AArch64 packed layout).
+    pub fn dispatch_matvec_q4_k_q8_k_neon_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        CppKernelBridge::matvec_q4_k_q8_k_neon_packed(w_packed, qx, out)
+    }
+
+    /// Dispatches packed-layout Q4_K x ActQ8_K batched GEMM (AArch64 packed layout).
+    pub fn dispatch_matmul_q4_k_q8_k_neon_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+    ) -> JxResult<()> {
+        CppKernelBridge::matmul_q4_k_q8_k_neon_packed(
+            w_packed, qx, out, seq_len, out_rows, out_rows,
+        )
+    }
+
     /// Host runs the AArch64 packed Q4_0 layout (4-row interleave, SDOT by element).
     pub fn supports_neon_packed_q4_0(&self) -> bool {
         #[cfg(target_arch = "aarch64")]
