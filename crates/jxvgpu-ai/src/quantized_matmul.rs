@@ -537,6 +537,14 @@ impl QuantizedWeightMatrix {
                 });
                 out
             }
+            WeightFormat::Q8_0 if cfg!(target_arch = "aarch64") => {
+                let bpr = in_f / 32;
+                let mut out = vec![0u8; groups * bpr * 544];
+                parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
+                    repack_q8_0_neon_range(src, part, row_bytes, bpr, lo, hi);
+                });
+                out
+            }
             WeightFormat::Q8_0 => {
                 let bpr = in_f / 32;
                 let mut out = vec![0u8; groups * bpr * 544];
@@ -1649,6 +1657,7 @@ pub(crate) fn packed_layout_supported(format: WeightFormat, dispatcher: &SimdDis
             && (dispatcher.supports_avx2_packed_q4_0() || dispatcher.supports_neon_packed_q4_0()))
         || (matches!(format, WeightFormat::Q4K | WeightFormat::Q6K)
             && dispatcher.supports_neon_packed_q4_k())
+        || (matches!(format, WeightFormat::Q8_0) && dispatcher.supports_neon_packed_q4_0())
 }
 
 /// True when a packed matrix of `format` runs through the ActQ8_K path with the AArch64 packed
@@ -2111,6 +2120,37 @@ fn pack_nibble_pair(lo: u8, hi: u8) -> (u8, u8) {
 /// 288-byte block column holds four 72-byte 4-row sub-groups of 4 f16 scales then
 /// `V0 = r0[0..8] | r1[0..8]`, `V1 = r2[0..8] | r3[0..8]`, `V2 = r0[8..16] | r1[8..16]`,
 /// `V3 = r2[8..16] | r3[8..16]` of the rows' `qs` bytes, each XORed with `0x88`.
+/// Repacks `rg_lo..rg_hi` 16-row groups of Q8_0 blocks into the AArch64 packed layout: each
+/// 544-byte column holds four 136-byte 4-row sub-groups of f16 scales x4, then
+/// `W[2k + h] = {qs_ra[8k..8k + 8], qs_rb[8k..8k + 8]}` with `(ra, rb)` rows `(0, 1)` for `h = 0`
+/// and `(2, 3)` for `h = 1`.
+fn repack_q8_0_neon_range(
+    src: &[u8],
+    dst: &mut [u8],
+    row_bytes: usize,
+    bpr: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+) {
+    for rg in rg_lo..rg_hi {
+        let group_dst = (rg - rg_lo) * bpr * 544;
+        for b in 0..bpr {
+            for g in 0..4usize {
+                let sub = group_dst + b * 544 + g * 136;
+                for r in 0..4usize {
+                    let s = (rg * 16 + g * 4 + r) * row_bytes + b * 34;
+                    dst[sub + 2 * r..sub + 2 * r + 2].copy_from_slice(&src[s..s + 2]);
+                    let (h, half) = (r / 2, (r % 2) * 8);
+                    for k in 0..4usize {
+                        let o = sub + 8 + (2 * k + h) * 16 + half;
+                        dst[o..o + 8].copy_from_slice(&src[s + 2 + 8 * k..s + 2 + 8 * k + 8]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn repack_q4_0_neon_range(
     src: &[u8],
     dst: &mut [u8],
@@ -2666,6 +2706,24 @@ fn dequantize_row_vnni_packed(
     let r = row_idx % 16;
     let lane = PACKED_LANE_ROW[r];
     match fmt {
+        WeightFormat::Q8_0 if cfg!(target_arch = "aarch64") => {
+            let bpr = in_features / 32;
+            let (g, rr) = (r / 4, r % 4);
+            let (h, half) = (rr / 2, (rr % 2) * 8);
+            for b in 0..bpr {
+                let sub = (rg * bpr + b) * 544 + g * 136;
+                let d = f16_to_f32(u16::from_le_bytes([
+                    raw[sub + 2 * rr],
+                    raw[sub + 2 * rr + 1],
+                ]));
+                for k in 0..4usize {
+                    let o = sub + 8 + (2 * k + h) * 16 + half;
+                    for i in 0..8usize {
+                        dst[b * 32 + 8 * k + i] = d * (raw[o + i] as i8) as f32;
+                    }
+                }
+            }
+        }
         WeightFormat::Q4_0 if cfg!(target_arch = "aarch64") => {
             let bpr = in_features / 32;
             let (g, rr) = (r / 4, r % 4);
@@ -3828,7 +3886,7 @@ mod tests {
     }
 
     #[test]
-    fn neon_packed_q4_k_matches_plain_layout() {
+    fn neon_packed_layouts_match_plain() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
         if disp.supports_vnni_packed() || !packed_layout_supported(WeightFormat::Q4K, &disp) {
@@ -4007,6 +4065,57 @@ mod tests {
         )
         .expect("packed triple q6");
         close(&v2, &v3);
+
+        // Q8_0 (ActQ8_0 path) on the AArch64 packed layout.
+        let bpr = in_f / 32;
+        let mut q8 = Vec::with_capacity(out_f * bpr * 34);
+        for r in 0..out_f {
+            for b in 0..bpr {
+                q8.extend_from_slice(
+                    &f32_to_f16(0.01 + 0.001 * ((r + b) % 7) as f32).to_le_bytes(),
+                );
+                for i in 0..32 {
+                    q8.push(((r * 31 + b * 17 + i * 13) % 256) as u8);
+                }
+            }
+        }
+        let mk8 = || QuantizedWeightMatrix {
+            out_features: out_f,
+            in_features: in_f,
+            format: WeightFormat::Q8_0,
+            row_bytes: bpr * 34,
+            bytes: WeightBytes::Owned(Arc::new(q8.clone())),
+            vnni_packed: false,
+            _mem_guard: None,
+        };
+        let plain8 = mk8();
+        let packed8 = mk8().into_vnni_packed();
+        assert!(packed8.is_vnni_packed());
+        for r in 0..out_f {
+            let mut a = vec![0.0f32; in_f];
+            let mut b = vec![0.0f32; in_f];
+            plain8
+                .dequantize_row_to_f32(r, &mut a)
+                .expect("plain q8 row");
+            packed8
+                .dequantize_row_to_f32(r, &mut b)
+                .expect("packed q8 row");
+            assert_eq!(a, b, "q8 row {r}");
+        }
+        for seq in [1usize, 3, 4, 5, 8] {
+            let x: Vec<f32> = (0..seq * in_f)
+                .map(|i| ((i * 11 % 83) as f32 - 41.0) * 0.01)
+                .collect();
+            let mut a = vec![0.0f32; seq * out_f];
+            let mut b = vec![0.0f32; seq * out_f];
+            plain8
+                .linear_forward(&x, seq, &mut a, &disp, Some(&executor))
+                .expect("plain q8");
+            packed8
+                .linear_forward(&x, seq, &mut b, &disp, Some(&executor))
+                .expect("packed q8");
+            close(&a, &b);
+        }
     }
 
     /// Builds a deterministic, valid raw Q4_K weight matrix. `from_f32` cannot quantize

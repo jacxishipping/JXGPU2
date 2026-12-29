@@ -643,6 +643,13 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_q8_k_neon_packed(
 jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_q8_k_neon_packed(
     const void* w_packed, const jxvgpu_act_q8_k_block_t* qx, float* out,
     size_t seq_len, size_t out_rows, size_t superblocks_per_row, size_t out_stride);
+/* ARM64 packed Q8_0 (4-row x 8-byte interleave inside the 16-row x 544-byte container). */
+jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_q8_0_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q8_0_q8_0_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 /* ARM64 packed Q4_0 (4-row interleave inside the 16-row x 288-byte packed container). */
 jxvgpu_status_t jxvgpu_repack_neon_q4_0(const void* src, void* dst, size_t row_bytes, size_t bpr,
                                          size_t rg_lo, size_t rg_hi);
