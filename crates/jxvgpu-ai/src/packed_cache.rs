@@ -22,7 +22,7 @@ use crate::quantized_matmul::{
 #[cfg(not(target_arch = "aarch64"))]
 const CACHE_LAYOUT_VERSION: u32 = 1;
 #[cfg(target_arch = "aarch64")]
-const CACHE_LAYOUT_VERSION: u32 = 0x4152_0004;
+const CACHE_LAYOUT_VERSION: u32 = 0x4152_0005;
 const FOOTER_MAGIC: &[u8; 8] = b"JXVPKEND";
 const FOOTER_SIZE: usize = 8 + 4 + 4 + 8 + 8 + 4 + 4 + 8 + 8 + 8;
 const DATA_ALIGN: u64 = 64;

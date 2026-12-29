@@ -559,6 +559,14 @@ impl QuantizedWeightMatrix {
                 });
                 out
             }
+            WeightFormat::Q5K if cfg!(target_arch = "aarch64") => {
+                let sbpr = in_f / 256;
+                let mut out = vec![0u8; groups * sbpr * 2880];
+                parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
+                    repack_q5_k_neon_range(src, part, row_bytes, sbpr, lo, hi);
+                });
+                out
+            }
             WeightFormat::Q4K if cfg!(target_arch = "aarch64") => {
                 let sbpr = in_f / 256;
                 let mut out = vec![0u8; groups * sbpr * 2368];
@@ -1655,8 +1663,10 @@ pub(crate) fn packed_layout_supported(format: WeightFormat, dispatcher: &SimdDis
     dispatcher.supports_vnni_packed()
         || (matches!(format, WeightFormat::Q4_0)
             && (dispatcher.supports_avx2_packed_q4_0() || dispatcher.supports_neon_packed_q4_0()))
-        || (matches!(format, WeightFormat::Q4K | WeightFormat::Q6K)
-            && dispatcher.supports_neon_packed_q4_k())
+        || (matches!(
+            format,
+            WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
+        ) && dispatcher.supports_neon_packed_q4_k())
         || (matches!(format, WeightFormat::Q8_0) && dispatcher.supports_neon_packed_q4_0())
 }
 
@@ -1664,7 +1674,11 @@ pub(crate) fn packed_layout_supported(format: WeightFormat, dispatcher: &SimdDis
 /// kernels (instead of the x86 packed ActQ8_0 kernels).
 #[inline]
 fn q8_k_packed_format(format: WeightFormat) -> bool {
-    cfg!(target_arch = "aarch64") && matches!(format, WeightFormat::Q4K | WeightFormat::Q6K)
+    cfg!(target_arch = "aarch64")
+        && matches!(
+            format,
+            WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
+        )
 }
 
 /// Byte size of the VNNI packed layout for `format`, or `None` when the format/dimensions are
@@ -1897,6 +1911,9 @@ fn matvec_weight_chunk_q8_k(
         WeightFormat::Q6K if packed => {
             dispatcher.dispatch_matvec_q6_k_q8_k_neon_packed(w_chunk, qx, out)
         }
+        WeightFormat::Q5K if packed => {
+            dispatcher.dispatch_matvec_q5_k_q8_k_neon_packed(w_chunk, qx, out)
+        }
         WeightFormat::Q3K => dispatcher.dispatch_matvec_q3_k_q8_k(w_chunk, qx, out),
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_q8_k(w_chunk, qx, out),
         WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_q8_k(w_chunk, qx, out),
@@ -1926,6 +1943,9 @@ fn matmul_weight_chunk_q8_k(
         }
         WeightFormat::Q6K if packed => {
             dispatcher.dispatch_matmul_q6_k_q8_k_neon_packed(w_chunk, qx, out, seq_len, out_rows)
+        }
+        WeightFormat::Q5K if packed => {
+            dispatcher.dispatch_matmul_q5_k_q8_k_neon_packed(w_chunk, qx, out, seq_len, out_rows)
         }
         WeightFormat::Q3K => {
             dispatcher.dispatch_matmul_q3_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
@@ -2360,6 +2380,53 @@ fn repack_q8_0_range(
 /// each 2368-byte column holds four 592-byte 4-row sub-groups of f16 `d` x4, f16 `dmin` x4,
 /// unpacked scales `sc[j][r]`, mins `mn[j][r]`, then `V[c][t]` (c < 4, t < 8) whose byte
 /// `4r + u` is `qs_r[32c + 4t + u]`.
+/// Repacks Q5_K into the AArch64 packed layout: the Q4_K packed sub-group (with Q5_K's own
+/// `d`, `dmin`, scales and low nibbles) in 720-byte sub-groups, followed by `H[t]` (t < 8)
+/// whose byte `4r + u` is `qh_r[4t + u]`.
+fn repack_q5_k_neon_range(
+    src: &[u8],
+    dst: &mut [u8],
+    row_bytes: usize,
+    sbpr: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+) {
+    for rg in rg_lo..rg_hi {
+        let group_dst = (rg - rg_lo) * sbpr * 2880;
+        for b in 0..sbpr {
+            for g in 0..4usize {
+                let sub = group_dst + b * 2880 + g * 720;
+                for r in 0..4usize {
+                    let s = (rg * 16 + g * 4 + r) * row_bytes + b * 176;
+                    dst[sub + 2 * r..sub + 2 * r + 2].copy_from_slice(&src[s..s + 2]);
+                    dst[sub + 8 + 2 * r..sub + 8 + 2 * r + 2].copy_from_slice(&src[s + 2..s + 4]);
+                    let scales = &src[s + 4..s + 16];
+                    for j in 0..8usize {
+                        let (sc, mn) = q4_k_scale_min(j, scales);
+                        dst[sub + 16 + 4 * j + r] = sc;
+                        dst[sub + 48 + 4 * j + r] = mn;
+                    }
+                    let qh = &src[s + 16..s + 48];
+                    let qs = &src[s + 48..s + 176];
+                    for c in 0..4usize {
+                        for t in 0..8usize {
+                            for u in 0..4usize {
+                                dst[sub + 80 + c * 128 + 16 * t + 4 * r + u] =
+                                    qs[32 * c + 4 * t + u];
+                            }
+                        }
+                    }
+                    for t in 0..8usize {
+                        for u in 0..4usize {
+                            dst[sub + 592 + 16 * t + 4 * r + u] = qh[4 * t + u];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn repack_q4_k_neon_range(
     src: &[u8],
     dst: &mut [u8],
@@ -2820,6 +2887,37 @@ fn dequantize_row_vnni_packed(
                     for k in 0..4usize {
                         let v = (blk[c * 64 + r * 4 + k] ^ 0x80) as i8;
                         dst[b * 32 + c * 4 + k] = v as f32 * d;
+                    }
+                }
+            }
+        }
+        WeightFormat::Q5K if cfg!(target_arch = "aarch64") => {
+            let sbpr = in_features / 256;
+            let (g, rr) = (r / 4, r % 4);
+            for sb in 0..sbpr {
+                let sub = (rg * sbpr + sb) * 2880 + g * 720;
+                let d = f16_to_f32(u16::from_le_bytes([
+                    raw[sub + 2 * rr],
+                    raw[sub + 2 * rr + 1],
+                ]));
+                let dmin = f16_to_f32(u16::from_le_bytes([
+                    raw[sub + 8 + 2 * rr],
+                    raw[sub + 8 + 2 * rr + 1],
+                ]));
+                for c in 0..4usize {
+                    for t in 0..8usize {
+                        for u in 0..4usize {
+                            let v = raw[sub + 80 + c * 128 + 16 * t + 4 * rr + u];
+                            let h = raw[sub + 592 + 16 * t + 4 * rr + u];
+                            for (half, q) in [(0usize, v & 0x0F), (1usize, v >> 4)] {
+                                let j = 2 * c + half;
+                                let q = q | (((h >> j) & 1) << 4);
+                                let sc = raw[sub + 16 + 4 * j + rr] as f32;
+                                let mn = raw[sub + 48 + 4 * j + rr] as f32;
+                                dst[sb * 256 + j * 32 + 4 * t + u] =
+                                    d * sc * (q as f32) - dmin * mn;
+                            }
+                        }
                     }
                 }
             }
@@ -4065,6 +4163,56 @@ mod tests {
         )
         .expect("packed triple q6");
         close(&v2, &v3);
+
+        // Q5_K on the AArch64 packed layout.
+        let mut q5k = Vec::with_capacity(out_f * sbpr * 176);
+        for r in 0..out_f {
+            for b in 0..sbpr {
+                let seed = r * 71 + b * 23;
+                q5k.extend_from_slice(&f32_to_f16(0.003 + 0.0005 * (r % 4) as f32).to_le_bytes());
+                q5k.extend_from_slice(&f32_to_f16(0.002 + 0.0005 * (r % 3) as f32).to_le_bytes());
+                for i in 0..172 {
+                    q5k.push(((seed + i * 37 + 5) % 256) as u8);
+                }
+            }
+        }
+        let mk5 = || QuantizedWeightMatrix {
+            out_features: out_f,
+            in_features: in_f,
+            format: WeightFormat::Q5K,
+            row_bytes: sbpr * 176,
+            bytes: WeightBytes::Owned(Arc::new(q5k.clone())),
+            vnni_packed: false,
+            _mem_guard: None,
+        };
+        let plain5 = mk5();
+        let packed5 = mk5().into_vnni_packed();
+        assert!(packed5.is_vnni_packed());
+        for r in 0..out_f {
+            let mut a = vec![0.0f32; in_f];
+            let mut b = vec![0.0f32; in_f];
+            plain5
+                .dequantize_row_to_f32(r, &mut a)
+                .expect("plain q5k row");
+            packed5
+                .dequantize_row_to_f32(r, &mut b)
+                .expect("packed q5k row");
+            assert_eq!(a, b, "q5k row {r}");
+        }
+        for seq in [1usize, 2, 4, 5] {
+            let x: Vec<f32> = (0..seq * in_f)
+                .map(|i| ((i * 11 % 83) as f32 - 41.0) * 0.01)
+                .collect();
+            let mut a = vec![0.0f32; seq * out_f];
+            let mut b = vec![0.0f32; seq * out_f];
+            plain5
+                .linear_forward(&x, seq, &mut a, &disp, Some(&executor))
+                .expect("plain q5k");
+            packed5
+                .linear_forward(&x, seq, &mut b, &disp, Some(&executor))
+                .expect("packed q5k");
+            close(&a, &b);
+        }
 
         // Q8_0 (ActQ8_0 path) on the AArch64 packed layout.
         let bpr = in_f / 32;
