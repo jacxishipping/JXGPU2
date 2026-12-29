@@ -3383,10 +3383,31 @@ mod tests {
             packed
                 .linear_forward(&x, 1, &mut out_packed, &disp, Some(&executor))
                 .expect("packed fwd");
-            for (i, (p, q)) in out_plain.iter().zip(&out_packed).enumerate() {
+            // Plain and packed decode may quantize the activation differently (on x86 the
+            // plain K-quant path uses ActQ8_K while the packed path uses ActQ8_0), so each is
+            // checked against its own reference instead of against the other: packed against
+            // the dequantized row times the ActQ8_0-quantized activation (tight), and plain
+            // against the exact FP32 product (loose, like the other ActQ8 parity tests).
+            let mut qx = vec![ActQ8_0Block::default(); in_f / 32];
+            disp.dispatch_quantize_act_q8_0_f32(&x, &mut qx)
+                .expect("quantize act q8_0");
+            let x_q8: Vec<f32> = qx
+                .iter()
+                .flat_map(|b| b.qs.iter().map(move |&q| q as f32 * b.d))
+                .collect();
+            let mut row = vec![0.0f32; in_f];
+            for i in 0..out_f {
+                plain.dequantize_row_to_f32(i, &mut row).expect("ref row");
+                let exact: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+                let ref_q8: f32 = row.iter().zip(&x_q8).map(|(w, v)| w * v).sum();
+                let (p, q) = (out_plain[i], out_packed[i]);
                 assert!(
-                    (p - q).abs() < 2e-2 * p.abs().max(1.0),
-                    "{fmt:?} decode idx {i}: plain={p} packed={q}"
+                    (q - ref_q8).abs() < 5e-3 * ref_q8.abs().max(1.0),
+                    "{fmt:?} decode idx {i}: packed={q} ActQ8_0 reference={ref_q8}"
+                );
+                assert!(
+                    (p - exact).abs() < 5e-2 * exact.abs().max(1.0),
+                    "{fmt:?} decode idx {i}: plain={p} FP32 reference={exact}"
                 );
             }
 
