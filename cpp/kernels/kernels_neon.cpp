@@ -994,10 +994,13 @@ inline void q5_high_bits(const uint8_t qh[4], uint8x16_t& h0, uint8x16_t& h1) no
 struct TraitsQ4_0 {
     using Blk = RawBlockQ4_0;
     static constexpr bool kHasMin = false;
+    /* decode() yields unsigned nibbles 0..15; the -8 offset is applied once per activation
+     * block as -8 * sum(x) in the integer accumulator's seed (see kOffset). */
+    static constexpr int32_t kOffset = 8;
     static inline void decode(const Blk& b, int8x16_t& q0, int8x16_t& q1) noexcept {
         const uint8x16_t p = vld1q_u8(b.qs);
-        q0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, vdupq_n_u8(0x0F))), vdupq_n_s8(8));
-        q1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), vdupq_n_s8(8));
+        q0 = vreinterpretq_s8_u8(vandq_u8(p, vdupq_n_u8(0x0F)));
+        q1 = vreinterpretq_s8_u8(vshrq_n_u8(p, 4));
     }
     static inline uint16_t d(const Blk& b) noexcept { return b.d_f16; }
     static inline uint16_t m(const Blk&) noexcept { return 0; }
@@ -1006,6 +1009,7 @@ struct TraitsQ4_0 {
 struct TraitsQ8_0 {
     using Blk = RawBlockQ8_0;
     static constexpr bool kHasMin = false;
+    static constexpr int32_t kOffset = 0;
     static inline void decode(const Blk& b, int8x16_t& q0, int8x16_t& q1) noexcept {
         q0 = vld1q_s8(b.qs);
         q1 = vld1q_s8(b.qs + 16);
@@ -1017,12 +1021,13 @@ struct TraitsQ8_0 {
 struct TraitsQ5_0 {
     using Blk = RawBlockQ5_0;
     static constexpr bool kHasMin = false;
+    static constexpr int32_t kOffset = 16;
     static inline void decode(const Blk& b, int8x16_t& q0, int8x16_t& q1) noexcept {
         uint8x16_t h0, h1;
         q5_high_bits(b.qh, h0, h1);
         const uint8x16_t p = vld1q_u8(b.qs);
-        q0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(p, vdupq_n_u8(0x0F)), h0)), vdupq_n_s8(16));
-        q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(p, 4), h1)), vdupq_n_s8(16));
+        q0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(p, vdupq_n_u8(0x0F)), h0));
+        q1 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(p, 4), h1));
     }
     static inline uint16_t d(const Blk& b) noexcept { return b.d_f16; }
     static inline uint16_t m(const Blk&) noexcept { return 0; }
@@ -1031,6 +1036,7 @@ struct TraitsQ5_0 {
 struct TraitsQ5_1 {
     using Blk = RawBlockQ5_1;
     static constexpr bool kHasMin = true;
+    static constexpr int32_t kOffset = 0;
     static inline void decode(const Blk& b, int8x16_t& q0, int8x16_t& q1) noexcept {
         uint8x16_t h0, h1;
         q5_high_bits(b.qh, h0, h1);
@@ -1053,10 +1059,14 @@ ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_0_
     for (size_t b = 0; b < blocks; ++b) {                                                          \
         int8x16_t x0[S], x1[S];                                                                    \
         float dx[S], sx[S];                                                                        \
+        int32x4_t seed[S];                                                                         \
         for (size_t s = 0; s < S; ++s) {                                                           \
             x0[s] = vld1q_s8(xs[s][b].qs);                                                         \
             x1[s] = vld1q_s8(xs[s][b].qs + 16);                                                    \
             dx[s] = xs[s][b].d;                                                                    \
+            seed[s] = T::kOffset == 0 ? vdupq_n_s32(0) : vsetq_lane_s32(-T::kOffset * (             \
+                static_cast<int32_t>(xs[s][b].sum_q_lo) + static_cast<int32_t>(xs[s][b].sum_q_hi)),  \
+                vdupq_n_s32(0), 0);                                                                \
             if (T::kHasMin) sx[s] = dx[s] * static_cast<float>(                                    \
                 static_cast<int32_t>(xs[s][b].sum_q_lo) + static_cast<int32_t>(xs[s][b].sum_q_hi));\
         }                                                                                          \
@@ -1069,7 +1079,7 @@ ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_0_
             int8x16_t q0, q1;                                                                      \
             T::decode(rows[r][b], q0, q1);                                                         \
             for (size_t s = 0; s < S; ++s) {                                                       \
-                const int32x4_t d = DOT(vdupq_n_s32(0), q0, q1, x0[s], x1[s]);                     \
+                const int32x4_t d = DOT(seed[s], q0, q1, x0[s], x1[s]);                            \
                 acc[r][s] = vfmaq_n_f32(acc[r][s], vcvtq_f32_s32(d), dw[r] * dx[s]);               \
                 if (T::kHasMin) macc[r][s] += mw[r] * sx[s];                                       \
             }                                                                                      \
@@ -1079,7 +1089,7 @@ ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_0_
         for (size_t s = 0; s < S; ++s) outs[s][r] = vaddvq_f32(acc[r][s]) + macc[r][s];           \
 }
 
-#define JXVGPU_DEFINE_LEGACY_DRIVER(NAME, ATTR, TILE)                                              \
+#define JXVGPU_DEFINE_LEGACY_DRIVER(NAME, ATTR, TILE, GEMV4)                                            \
 template <typename T>                                                                             \
 ATTR inline void NAME(const typename T::Blk* base, const jxvgpu_act_q8_0_block_t* qx, float* out, \
                       size_t seq_len, size_t out_rows, size_t bpr, size_t out_stride) noexcept {  \
@@ -1094,7 +1104,7 @@ ATTR inline void NAME(const typename T::Blk* base, const jxvgpu_act_q8_0_block_t
             float* outs[4] = {nullptr, nullptr, nullptr, nullptr};                                 \
             for (size_t s = 0; s < sn; ++s) outs[s] = out + (s0 + s) * out_stride + r0;            \
             if (rn == 4 && sn == 4) TILE<T, 4, 4>(rows, xs, bpr, outs);                            \
-            else if (rn == 4 && sn == 1) TILE<T, 4, 1>(rows, xs, bpr, outs);                       \
+            else if (rn == 4 && sn == 1) GEMV4<T>(rows, xs[0], bpr, outs[0]);                      \
             else if (rn == 4 && sn == 2) TILE<T, 4, 2>(rows, xs, bpr, outs);                       \
             else if (rn == 4 && sn == 3) TILE<T, 4, 3>(rows, xs, bpr, outs);                       \
             else {                                                                                 \
@@ -1110,11 +1120,51 @@ ATTR inline void NAME(const typename T::Blk* base, const jxvgpu_act_q8_0_block_t
     }                                                                                              \
 }
 
+/* Decode hot path (R = 4 rows, S = 1 token): scales are formed as one vector multiply and
+ * applied with lane FMAs, with the four rows' accumulators kept in registers. */
+#define JXVGPU_DEFINE_LEGACY_GEMV4(NAME, ATTR, DOT)                                                \
+template <typename T>                                                                             \
+ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_0_block_t* x,       \
+                      size_t blocks, float* out) noexcept {                                       \
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;                                 \
+    float32x4_t m4 = vdupq_n_f32(0.0f);                                                            \
+    const typename T::Blk* r0 = rows[0];                                                           \
+    const typename T::Blk* r1 = rows[1];                                                           \
+    const typename T::Blk* r2 = rows[2];                                                           \
+    const typename T::Blk* r3 = rows[3];                                                           \
+    for (size_t b = 0; b < blocks; ++b) {                                                          \
+        const int8x16_t x0 = vld1q_s8(x[b].qs), x1 = vld1q_s8(x[b].qs + 16);                       \
+        const int32_t sq = static_cast<int32_t>(x[b].sum_q_lo) + static_cast<int32_t>(x[b].sum_q_hi); \
+        const int32x4_t seed = T::kOffset == 0 ? vdupq_n_s32(0)                                    \
+                                               : vsetq_lane_s32(-T::kOffset * sq, vdupq_n_s32(0), 0); \
+        const uint16_t hd[4] = {T::d(r0[b]), T::d(r1[b]), T::d(r2[b]), T::d(r3[b])};               \
+        const float32x4_t sc = vmulq_n_f32(f16x4_to_f32(hd), x[b].d);                              \
+        int8x16_t q0, q1;                                                                          \
+        T::decode(r0[b], q0, q1);                                                                  \
+        a0 = vfmaq_laneq_f32(a0, vcvtq_f32_s32(DOT(seed, q0, q1, x0, x1)), sc, 0);                 \
+        T::decode(r1[b], q0, q1);                                                                  \
+        a1 = vfmaq_laneq_f32(a1, vcvtq_f32_s32(DOT(seed, q0, q1, x0, x1)), sc, 1);                 \
+        T::decode(r2[b], q0, q1);                                                                  \
+        a2 = vfmaq_laneq_f32(a2, vcvtq_f32_s32(DOT(seed, q0, q1, x0, x1)), sc, 2);                 \
+        T::decode(r3[b], q0, q1);                                                                  \
+        a3 = vfmaq_laneq_f32(a3, vcvtq_f32_s32(DOT(seed, q0, q1, x0, x1)), sc, 3);                 \
+        if (T::kHasMin) {                                                                          \
+            const uint16_t hm[4] = {T::m(r0[b]), T::m(r1[b]), T::m(r2[b]), T::m(r3[b])};           \
+            m4 = vfmaq_n_f32(m4, f16x4_to_f32(hm), x[b].d * static_cast<float>(sq));               \
+        }                                                                                          \
+    }                                                                                              \
+    /* Horizontal sums of a0..a3 into one vector {sum a0, sum a1, sum a2, sum a3}. */              \
+    const float32x4_t p01 = vpaddq_f32(a0, a1), p23 = vpaddq_f32(a2, a3);                          \
+    vst1q_f32(out, vaddq_f32(vpaddq_f32(p01, p23), m4));                                           \
+}
+
 JXVGPU_DEFINE_LEGACY_TILE(legacy_tile_base, , dot32_acc_base)
-JXVGPU_DEFINE_LEGACY_DRIVER(legacy_gemm_base, , legacy_tile_base)
+JXVGPU_DEFINE_LEGACY_GEMV4(legacy_gemv4_base, , dot32_acc_base)
+JXVGPU_DEFINE_LEGACY_DRIVER(legacy_gemm_base, , legacy_tile_base, legacy_gemv4_base)
 #if JXVGPU_NEON_HAS_DOTPROD_VARIANT
 JXVGPU_DEFINE_LEGACY_TILE(legacy_tile_sdot, JXVGPU_NEON_DOTPROD_FN, dot32_acc_sdot)
-JXVGPU_DEFINE_LEGACY_DRIVER(legacy_gemm_sdot, JXVGPU_NEON_DOTPROD_FN, legacy_tile_sdot)
+JXVGPU_DEFINE_LEGACY_GEMV4(legacy_gemv4_sdot, JXVGPU_NEON_DOTPROD_FN, dot32_acc_sdot)
+JXVGPU_DEFINE_LEGACY_DRIVER(legacy_gemm_sdot, JXVGPU_NEON_DOTPROD_FN, legacy_tile_sdot, legacy_gemv4_sdot)
 #endif
 
 inline bool neon_cpu_has_dotprod() noexcept {
@@ -1166,6 +1216,7 @@ struct PackedAct4 {
     int8x16_t x[2][4];   /* [token pair][k chunk of 8] */
     float32x4_t dx[2];   /* {dx(2sp), dx(2sp+1), dx(2sp), dx(2sp+1)} */
     float32x4_t sx[2];   /* same layout, dx * sum(q) (for formats with a min) */
+    int32x4_t sq[2];     /* {sum(q)(2sp), sum(q)(2sp+1), sum(q)(2sp), sum(q)(2sp+1)} */
 };
 
 JXVGPU_NEON_I8MM_FN inline void pack_act4(const jxvgpu_act_q8_0_block_t* const* xs, size_t blocks,
@@ -1182,6 +1233,10 @@ JXVGPU_NEON_I8MM_FN inline void pack_act4(const jxvgpu_act_q8_0_block_t* const* 
             const float s1 = a1.d * static_cast<float>(static_cast<int32_t>(a1.sum_q_lo) + static_cast<int32_t>(a1.sum_q_hi));
             const float sv[4] = {s0, s1, s0, s1};
             dst[b].sx[sp] = vld1q_f32(sv);
+            const int32_t q0s = static_cast<int32_t>(a0.sum_q_lo) + static_cast<int32_t>(a0.sum_q_hi);
+            const int32_t q1s = static_cast<int32_t>(a1.sum_q_lo) + static_cast<int32_t>(a1.sum_q_hi);
+            const int32_t qv[4] = {q0s, q1s, q0s, q1s};
+            dst[b].sq[sp] = vld1q_s32(qv);
         }
     }
 }
@@ -1210,7 +1265,8 @@ JXVGPU_NEON_I8MM_FN inline void legacy_tile_i8mm_4x4(const typename T::Blk* cons
             const float32x4_t dwr = rp == 0 ? vzip1q_f32(dw, dw) : vzip2q_f32(dw, dw);
             const float32x4_t mwr = rp == 0 ? vzip1q_f32(mw, mw) : vzip2q_f32(mw, mw);
             for (size_t sp = 0; sp < 2; ++sp) {
-                int32x4_t i = vmmlaq_s32(vdupq_n_s32(0), wp[0], a.x[sp][0]);
+                int32x4_t i = vmmlaq_s32(T::kOffset == 0 ? vdupq_n_s32(0) : vmulq_n_s32(a.sq[sp], -T::kOffset),
+                                         wp[0], a.x[sp][0]);
                 i = vmmlaq_s32(i, wp[1], a.x[sp][1]);
                 i = vmmlaq_s32(i, wp[2], a.x[sp][2]);
                 i = vmmlaq_s32(i, wp[3], a.x[sp][3]);
