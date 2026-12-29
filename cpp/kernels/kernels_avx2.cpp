@@ -3617,7 +3617,7 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_avx2(
         SmallFloatBuf<2048> dx_buf(4 * blocks_per_row);
         SmallFloatBuf<2048> neg8_buf(4 * blocks_per_row);
 
-        dispatch_bs4(seq_len, [&]<size_t BS>(size_t s_base) {
+        auto run_batch = [&]<size_t BS>(size_t s_base) {
             const jxvgpu_act_q8_0_block_t* qxs[BS];
             for (size_t j = 0; j < BS; ++j) {
                 qxs[j] = qx + (s_base + j) * blocks_per_row;
@@ -3678,7 +3678,15 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_avx2(
                 }
                 for (size_t j = 0; j < BS; ++j) out[(s_base + j) * out_stride + r] = sums[j];
             }
-        });
+        };
+        // Two-token tiles reduce AVX2 register pressure; keep a three-token tail together.
+        size_t s = 0;
+        for (; seq_len - s >= 4; s += 2) run_batch.template operator()<2>(s);
+        switch (seq_len - s) {
+            case 1: run_batch.template operator()<1>(s); break;
+            case 2: run_batch.template operator()<2>(s); break;
+            case 3: run_batch.template operator()<3>(s); break;
+        }
         return JXVGPU_STATUS_OK;
     } catch (...) {
         return JXVGPU_STATUS_INTERNAL_ERROR;

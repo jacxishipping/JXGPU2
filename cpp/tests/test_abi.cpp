@@ -1336,7 +1336,7 @@ int main() {
         ) -> int {
             (void)fn_matmul_neon;
             const size_t in_dim = act_blocks_per_vec * 32;
-            for (size_t seq : {size_t(1), size_t(2), size_t(4), size_t(5)}) {
+            for (size_t seq : {size_t(1), size_t(2), size_t(3), size_t(4), size_t(5), size_t(6), size_t(7), size_t(8)}) {
                 std::vector<float> x_batch(seq * in_dim);
                 for (size_t i = 0; i < x_batch.size(); ++i) {
                     x_batch[i] = static_cast<float>(static_cast<int>((i * 17 + seq * 7) % 37) - 18) * 0.04f;
