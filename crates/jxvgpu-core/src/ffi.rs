@@ -737,6 +737,30 @@ extern "C" {
     ) -> i32;
 
     // ABI 0.13.0 AVX2 packed rows-in-lanes Q4_0 kernels (same layout as the VNNI packed kernels)
+    fn jxvgpu_kernel_matvec_q4_0_q8_0_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_0_q8_0_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_repack_neon_q4_0(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
     fn jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed(
         w_packed: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -1532,6 +1556,75 @@ extern "C" {
         x: *const f32,
         out_blocks: *mut ActQ8_KBlock,
         num_blocks: usize,
+    ) -> i32;
+    fn jxvgpu_quantize_act_q8_k_f32_neon(
+        x: *const f32,
+        out_blocks: *mut ActQ8_KBlock,
+        num_blocks: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q4_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q6_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q6_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q3_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q3_k_q8_k_neon(
+        w: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
     ) -> i32;
 
     fn jxvgpu_kernel_matvec_q4_k_q8_k_scalar(
@@ -3845,6 +3938,164 @@ impl CppKernelBridge {
         map_status(st, "jxvgpu_quantize_act_q8_k_f32_avx2")
     }
 
+    pub fn quantize_act_q8_k_f32_neon(x: &[f32], out_blocks: &mut [ActQ8_KBlock]) -> JxResult<()> {
+        if x.len() != out_blocks.len().saturating_mul(256) {
+            return Err(JxError::InvalidArgument(format!(
+                "quantize_act_q8_k_f32_neon: x.len() ({}) != out_blocks.len()*256 ({})",
+                x.len(),
+                out_blocks.len().saturating_mul(256)
+            )));
+        }
+        let st = unsafe {
+            jxvgpu_quantize_act_q8_k_f32_neon(x.as_ptr(), out_blocks.as_mut_ptr(), out_blocks.len())
+        };
+        map_status(st, "jxvgpu_quantize_act_q8_k_f32_neon")
+    }
+
+    pub fn matvec_q4_k_q8_k_neon(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            144,
+            true,
+            "matvec_q4_k_q8_k_neon",
+            jxvgpu_kernel_matvec_q4_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q4_k_q8_k_neon,
+        )
+    }
+
+    pub fn matmul_q4_k_q8_k_neon(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            144,
+            true,
+            "matmul_q4_k_q8_k_neon",
+            jxvgpu_kernel_matmul_q4_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q4_k_q8_k_neon,
+        )
+    }
+
+    pub fn matvec_q5_k_q8_k_neon(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            176,
+            true,
+            "matvec_q5_k_q8_k_neon",
+            jxvgpu_kernel_matvec_q5_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q5_k_q8_k_neon,
+        )
+    }
+
+    pub fn matmul_q5_k_q8_k_neon(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            176,
+            true,
+            "matmul_q5_k_q8_k_neon",
+            jxvgpu_kernel_matmul_q5_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q5_k_q8_k_neon,
+        )
+    }
+
+    pub fn matvec_q6_k_q8_k_neon(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            210,
+            true,
+            "matvec_q6_k_q8_k_neon",
+            jxvgpu_kernel_matvec_q6_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q6_k_q8_k_neon,
+        )
+    }
+
+    pub fn matmul_q6_k_q8_k_neon(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            210,
+            true,
+            "matmul_q6_k_q8_k_neon",
+            jxvgpu_kernel_matmul_q6_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q6_k_q8_k_neon,
+        )
+    }
+
+    pub fn matvec_q3_k_q8_k_neon(w: &[u8], qx: &[ActQ8_KBlock], out: &mut [f32]) -> JxResult<()> {
+        Self::matvec_q8_k_impl(
+            w,
+            qx,
+            out,
+            110,
+            true,
+            "matvec_q3_k_q8_k_neon",
+            jxvgpu_kernel_matvec_q3_k_q8_k_scalar,
+            jxvgpu_kernel_matvec_q3_k_q8_k_neon,
+        )
+    }
+
+    pub fn matmul_q3_k_q8_k_neon(
+        w: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        Self::matmul_q8_k_impl(
+            w,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            110,
+            true,
+            "matmul_q3_k_q8_k_neon",
+            jxvgpu_kernel_matmul_q3_k_q8_k_scalar,
+            jxvgpu_kernel_matmul_q3_k_q8_k_neon,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn matvec_q8_k_impl(
         w_bytes: &[u8],
@@ -3868,7 +4119,8 @@ impl CppKernelBridge {
             usize,
         ) -> i32,
     ) -> JxResult<()> {
-        if use_avx2 {
+        // `use_avx2` selects the SIMD kernel; on aarch64 that kernel is the NEON one.
+        if use_avx2 && cfg!(target_arch = "x86_64") {
             Self::ensure_avx2_fma_f16c()?;
         }
         let in_cols = qx.len().saturating_mul(256);
@@ -3923,7 +4175,8 @@ impl CppKernelBridge {
             usize,
         ) -> i32,
     ) -> JxResult<()> {
-        if use_avx2 {
+        // `use_avx2` selects the SIMD kernel; on aarch64 that kernel is the NEON one.
+        if use_avx2 && cfg!(target_arch = "x86_64") {
             Self::ensure_avx2_fma_f16c()?;
         }
         let in_cols = if seq_len == 0 {
@@ -4517,6 +4770,70 @@ impl CppKernelBridge {
 
     /// `Q4_0 × ActQ8_0` GEMV over packed rows-in-lanes weights using 256-bit AVX2
     /// (`into_vnni_packed` layout; no AVX-512 required).
+    /// `Q4_0 × ActQ8_0` GEMV over the AArch64 packed layout (4-row interleave, SDOT by element).
+    pub fn matvec_q4_0_q8_0_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            18,
+            false,
+            "matvec_q4_0_q8_0_neon_packed",
+            jxvgpu_kernel_matvec_q4_0_q8_0_neon_packed,
+        )
+    }
+
+    /// `Q4_0 × ActQ8_0` batched GEMM over the AArch64 packed layout.
+    pub fn matmul_q4_0_q8_0_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            18,
+            false,
+            "matmul_q4_0_q8_0_neon_packed",
+            jxvgpu_kernel_matmul_q4_0_q8_0_neon_packed,
+        )
+    }
+
+    /// Repacks 16-row groups `[rg_begin, rg_end)` of Q4_0 into the AArch64 packed layout.
+    pub fn repack_neon_q4_0(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        blocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            blocks_per_row,
+            32,
+            18,
+            288,
+            rg_begin,
+            rg_end,
+            "repack_neon_q4_0",
+            jxvgpu_repack_neon_q4_0,
+        )
+    }
+
     pub fn matvec_q4_0_q8_0_avx2_packed(
         w_packed: &[u8],
         qx: &[ActQ8_0Block],

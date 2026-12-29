@@ -155,12 +155,14 @@ impl TransformerModel {
     ) -> JxResult<Self> {
         let path = path.as_ref();
         let gguf = GgufFile::open(path)?;
-        let mut cache =
-            if dispatcher.supports_vnni_packed() || dispatcher.supports_avx2_packed_q4_0() {
-                PackedCache::open(path)
-            } else {
-                None
-            };
+        let mut cache = if dispatcher.supports_vnni_packed()
+            || dispatcher.supports_avx2_packed_q4_0()
+            || dispatcher.supports_neon_packed_q4_0()
+        {
+            PackedCache::open(path)
+        } else {
+            None
+        };
         Self::from_gguf_impl(
             &gguf,
             max_seq_len_override,
@@ -565,6 +567,18 @@ impl TransformerModel {
     /// Executes a forward pass writing the final vocabulary logits directly into `logits_out`
     /// (`logits_out.len() == vocab_size`), eliminating per-token `Vec<f32>` heap allocations
     /// and OS page faults on large-vocabulary models (`128K–152K` vocab).
+    /// Runs one throwaway forward pass on a single token into a scratch KV cache, so the
+    /// first real request does not pay first-touch page faults on the mmap'd weights or
+    /// worker-pool wakeup. Mirrors llama.cpp's default warmup run.
+    pub fn warmup(&self) -> JxResult<()> {
+        let mut kv_cache = self.allocate_kv_cache()?;
+        let mut scratch = InferenceScratch::new();
+        let mut logits = vec![0.0f32; self.config.vocab_size];
+        // Token 1 is BOS for llama-family vocabularies; any in-range id works for a warmup.
+        let tok = 1u32.min(self.config.vocab_size.saturating_sub(1) as u32);
+        self.forward_tokens_into_logits(&[tok], 0, &mut kv_cache, &mut scratch, &mut logits)
+    }
+
     pub fn forward_tokens_into_logits(
         &self,
         tokens: &[u32],

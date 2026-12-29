@@ -489,7 +489,17 @@ impl QuantizedWeightMatrix {
                 let bpr = in_f / 32;
                 let mut out = vec![0u8; groups * bpr * 288];
                 parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
-                    if jxvgpu_core::ffi::CppKernelBridge::repack_vnni_q4_0(
+                    // AArch64 has its own Q4_0 packed layout (4-row interleave); see
+                    // `dequantize_row_vnni_packed`.
+                    if cfg!(target_arch = "aarch64") {
+                        if jxvgpu_core::ffi::CppKernelBridge::repack_neon_q4_0(
+                            src, part, row_bytes, bpr, lo, hi,
+                        )
+                        .is_err()
+                        {
+                            repack_q4_0_neon_range(src, part, row_bytes, bpr, lo, hi);
+                        }
+                    } else if jxvgpu_core::ffi::CppKernelBridge::repack_vnni_q4_0(
                         src, part, row_bytes, bpr, lo, hi,
                     )
                     .is_err()
@@ -1561,7 +1571,8 @@ impl QuantizedWeightMatrix {
 /// AVX-512 VNNI hosts cover every packable format; AVX2-tier hosts cover packed `Q4_0`.
 pub(crate) fn packed_layout_supported(format: WeightFormat, dispatcher: &SimdDispatcher) -> bool {
     dispatcher.supports_vnni_packed()
-        || (matches!(format, WeightFormat::Q4_0) && dispatcher.supports_avx2_packed_q4_0())
+        || (matches!(format, WeightFormat::Q4_0)
+            && (dispatcher.supports_avx2_packed_q4_0() || dispatcher.supports_neon_packed_q4_0()))
 }
 
 /// Byte size of the VNNI packed layout for `format`, or `None` when the format/dimensions are
@@ -1999,6 +2010,48 @@ fn pack_nibble_pair(lo: u8, hi: u8) -> (u8, u8) {
     ((lo & 0x0F) | ((hi & 0x0F) << 4), (lo >> 4) | (hi & 0xF0))
 }
 
+/// Repacks `rg_lo..rg_hi` 16-row groups of Q4_0 blocks into the AArch64 packed layout: each
+/// 288-byte block column holds four 72-byte 4-row sub-groups of 4 f16 scales then
+/// `V0 = r0[0..8] | r1[0..8]`, `V1 = r2[0..8] | r3[0..8]`, `V2 = r0[8..16] | r1[8..16]`,
+/// `V3 = r2[8..16] | r3[8..16]` of the rows' `qs` bytes, each XORed with `0x88`.
+fn repack_q4_0_neon_range(
+    src: &[u8],
+    dst: &mut [u8],
+    row_bytes: usize,
+    bpr: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+) {
+    for rg in rg_lo..rg_hi {
+        let group_dst = (rg - rg_lo) * bpr * 288;
+        for b in 0..bpr {
+            for g in 0..4usize {
+                let sub = group_dst + b * 288 + g * 72;
+                for r in 0..4usize {
+                    let s = (rg * 16 + g * 4 + r) * row_bytes + b * 18;
+                    dst[sub + 2 * r] = src[s];
+                    dst[sub + 2 * r + 1] = src[s + 1];
+                    let (off, _, _) = neon_q4_0_pos(r, 0);
+                    for t in 0..8usize {
+                        dst[sub + off + t] = src[s + 2 + t] ^ 0x88;
+                        dst[sub + off + 32 + t] = src[s + 2 + 8 + t] ^ 0x88;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Byte offset inside a 72-byte AArch64 Q4_0 sub-group of row `r`'s `qs[i]` (`i` in 0..16),
+/// plus the row and index it came from.
+#[inline]
+fn neon_q4_0_pos(r: usize, i: usize) -> (usize, usize, usize) {
+    let vlo = if r < 2 { 8 } else { 24 };
+    let half = (r & 1) * 8;
+    let off = vlo + half + if i < 8 { i } else { 32 + (i - 8) };
+    (off, r, i)
+}
+
 /// Repacks `rg_lo..rg_hi` 16-row groups of Q4_0 blocks into the packed layout.
 fn repack_q4_0_range(
     src: &[u8],
@@ -2430,6 +2483,23 @@ fn dequantize_row_vnni_packed(
     let r = row_idx % 16;
     let lane = PACKED_LANE_ROW[r];
     match fmt {
+        WeightFormat::Q4_0 if cfg!(target_arch = "aarch64") => {
+            let bpr = in_features / 32;
+            let (g, rr) = (r / 4, r % 4);
+            for b in 0..bpr {
+                let sub = (rg * bpr + b) * 288 + g * 72;
+                let d = f16_to_f32(u16::from_le_bytes([
+                    raw[sub + 2 * rr],
+                    raw[sub + 2 * rr + 1],
+                ]));
+                for i in 0..16usize {
+                    let (off, _, _) = neon_q4_0_pos(rr, i);
+                    let v = raw[sub + off] ^ 0x88;
+                    dst[b * 32 + i] = ((v & 0x0F) as f32 - 8.0) * d;
+                    dst[b * 32 + 16 + i] = ((v >> 4) as f32 - 8.0) * d;
+                }
+            }
+        }
         WeightFormat::Q4_0 => {
             let bpr = in_features / 32;
             for b in 0..bpr {
