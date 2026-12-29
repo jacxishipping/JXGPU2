@@ -627,6 +627,33 @@ jxvgpu_status_t jxvgpu_quantize_act_q8_k_f32_scalar(
     const float* x, jxvgpu_act_q8_k_block_t* out_blocks, size_t num_blocks);
 jxvgpu_status_t jxvgpu_quantize_act_q8_k_f32_avx2(
     const float* x, jxvgpu_act_q8_k_block_t* out_blocks, size_t num_blocks);
+/* ARM64 NEON ActQ8_K quantization and K-quant integer GEMV/GEMM (SDOT selected at runtime). */
+jxvgpu_status_t jxvgpu_quantize_act_q8_k_f32_neon(
+    const float* x, jxvgpu_act_q8_k_block_t* out_blocks, size_t num_blocks);
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q6_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_k_neon(
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 
 jxvgpu_status_t jxvgpu_kernel_matvec_q4_k_q8_k_scalar(
     const void* w_q4k, const jxvgpu_act_q8_k_block_t* qx, float* out,

@@ -639,7 +639,8 @@ impl SimdDispatcher {
     /// AVX-512 hosts intentionally use the 256-bit implementation to avoid frequency
     /// downclocking, since the current kernels do not require AVX-512 VNNI.
     pub fn supports_q8_k_gemv(&self) -> bool {
-        matches!(self.selected_isa, SimdTier::Avx2Fma | SimdTier::Avx512) && self.has_f16c
+        (matches!(self.selected_isa, SimdTier::Avx2Fma | SimdTier::Avx512) && self.has_f16c)
+            || self.selected_isa == SimdTier::Neon
     }
 
     /// Host can run the VNNI-packed rows-in-lanes kernels (repacked weights + `vpdpbusd`).
@@ -1256,7 +1257,11 @@ impl SimdDispatcher {
         out_blocks: &mut [jxvgpu_core::ActQ8_KBlock],
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::quantize_act_q8_k_f32_avx2(x, out_blocks)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::quantize_act_q8_k_f32_neon(x, out_blocks)
+            } else {
+                CppKernelBridge::quantize_act_q8_k_f32_avx2(x, out_blocks)
+            }
         } else {
             CppKernelBridge::quantize_act_q8_k_f32_scalar(x, out_blocks)
         }
@@ -1269,7 +1274,11 @@ impl SimdDispatcher {
         out: &mut [f32],
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matvec_q3_k_q8_k_avx2(w, qx, out)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matvec_q3_k_q8_k_neon(w, qx, out)
+            } else {
+                CppKernelBridge::matvec_q3_k_q8_k_avx2(w, qx, out)
+            }
         } else {
             CppKernelBridge::matvec_q3_k_q8_k_scalar(w, qx, out)
         }
@@ -1285,7 +1294,11 @@ impl SimdDispatcher {
         _in_cols: usize,
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matmul_q3_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matmul_q3_k_q8_k_neon(w, qx, out, seq_len, out_rows, out_rows)
+            } else {
+                CppKernelBridge::matmul_q3_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            }
         } else {
             CppKernelBridge::matmul_q3_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
         }
@@ -1298,7 +1311,11 @@ impl SimdDispatcher {
         out: &mut [f32],
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matvec_q4_k_q8_k_avx2(w, qx, out)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matvec_q4_k_q8_k_neon(w, qx, out)
+            } else {
+                CppKernelBridge::matvec_q4_k_q8_k_avx2(w, qx, out)
+            }
         } else {
             CppKernelBridge::matvec_q4_k_q8_k_scalar(w, qx, out)
         }
@@ -1314,7 +1331,11 @@ impl SimdDispatcher {
         _in_cols: usize,
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matmul_q4_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matmul_q4_k_q8_k_neon(w, qx, out, seq_len, out_rows, out_rows)
+            } else {
+                CppKernelBridge::matmul_q4_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            }
         } else {
             CppKernelBridge::matmul_q4_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
         }
@@ -1327,7 +1348,11 @@ impl SimdDispatcher {
         out: &mut [f32],
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matvec_q5_k_q8_k_avx2(w, qx, out)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matvec_q5_k_q8_k_neon(w, qx, out)
+            } else {
+                CppKernelBridge::matvec_q5_k_q8_k_avx2(w, qx, out)
+            }
         } else {
             CppKernelBridge::matvec_q5_k_q8_k_scalar(w, qx, out)
         }
@@ -1343,7 +1368,11 @@ impl SimdDispatcher {
         _in_cols: usize,
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matmul_q5_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matmul_q5_k_q8_k_neon(w, qx, out, seq_len, out_rows, out_rows)
+            } else {
+                CppKernelBridge::matmul_q5_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            }
         } else {
             CppKernelBridge::matmul_q5_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
         }
@@ -1356,7 +1385,11 @@ impl SimdDispatcher {
         out: &mut [f32],
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matvec_q6_k_q8_k_avx2(w, qx, out)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matvec_q6_k_q8_k_neon(w, qx, out)
+            } else {
+                CppKernelBridge::matvec_q6_k_q8_k_avx2(w, qx, out)
+            }
         } else {
             CppKernelBridge::matvec_q6_k_q8_k_scalar(w, qx, out)
         }
@@ -1372,7 +1405,11 @@ impl SimdDispatcher {
         _in_cols: usize,
     ) -> JxResult<()> {
         if self.supports_q8_k_gemv() {
-            CppKernelBridge::matmul_q6_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            if self.selected_isa == SimdTier::Neon {
+                CppKernelBridge::matmul_q6_k_q8_k_neon(w, qx, out, seq_len, out_rows, out_rows)
+            } else {
+                CppKernelBridge::matmul_q6_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
+            }
         } else {
             CppKernelBridge::matmul_q6_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
         }
@@ -1514,7 +1551,7 @@ mod tests {
         let d_arm = SimdDispatcher::try_new(&arm_cpu, None, 4).expect("neon");
         assert_eq!(d_arm.selected_isa(), SimdTier::Neon);
         assert_eq!(d_arm.effective_quant_isa(), SimdTier::Neon);
-        assert!(!d_arm.supports_q8_k_gemv());
+        assert!(d_arm.supports_q8_k_gemv()); // NEON has ActQ8_K K-quant kernels
         assert!(d_arm.clone().with_isa_override(SimdTier::Scalar).is_ok());
         assert!(matches!(
             d_arm.with_isa_override(SimdTier::Avx2Fma),

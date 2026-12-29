@@ -23,31 +23,8 @@ namespace {
 #if JXVGPU_HAS_ARM_NEON_TU
 
 inline float f16_bits_to_f32_neon(uint16_t half) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
-    const uint32_t exp = static_cast<uint32_t>((half >> 10) & 0x1fu);
-    const uint32_t mant = static_cast<uint32_t>(half & 0x03ffu);
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            uint32_t m = mant;
-            int32_t e = -14;
-            while ((m & 0x0400u) == 0) {
-                m <<= 1;
-                --e;
-            }
-            m &= 0x03ffu;
-            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7f800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, sizeof(float));
-    return out;
+    /* AArch64 FCVT: exact IEEE half -> single (subnormals, infinities and NaNs included). */
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(half))), 0);
 }
 
 #pragma pack(push, 1)
@@ -2006,5 +1983,349 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_0_neon(
     return JXVGPU_STATUS_UNSUPPORTED_ISA;
 #endif
 }
+
+} // extern "C"
+
+#if JXVGPU_HAS_ARM_NEON_TU
+/* ---- K-quant x ActQ8_K (one activation scale per 256-weight super-block) ----
+ * Matches the ggml/llama.cpp formulation: sub-block integer dots are multiplied by the
+ * integer sub-block scales and summed in int32 lanes, so each super-block costs a single
+ * float multiply-add per output, and the Q4_K/Q5_K mins come from the activation bsums.
+ * Register-blocked over 4 weight rows x up to 4 tokens, with a runtime-selected SDOT path. */
+namespace jxvgpu_neon_q8k {
+
+/* Unpacks the eight 6-bit scales and mins of a Q4_K/Q5_K super-block (ggml layout). */
+inline void k4_scales_mins_u8(const uint8_t packed[12], uint8_t sc[8], uint8_t mn[8]) noexcept {
+    uint32_t u[4];
+    std::memcpy(u, packed, 12);
+    constexpr uint32_t kmask1 = 0x3f3f3f3fu, kmask2 = 0x0f0f0f0fu, kmask3 = 0x03030303u;
+    u[3] = ((u[2] >> 4) & kmask2) | (((u[1] >> 6) & kmask3) << 4);
+    const uint32_t uaux = u[1] & kmask1;
+    u[1] = (u[2] & kmask2) | (((u[0] >> 6) & kmask3) << 4);
+    u[2] = uaux;
+    u[0] &= kmask1;
+    std::memcpy(sc, u, 8);
+    std::memcpy(mn, u + 2, 8);
+}
+
+/* Sum over the 16 bsums of a Q8_K block weighted by the 8 sub-block mins (two bsums each). */
+inline int32_t bsums_dot_mins(const int16_t bsums[16], const uint8_t mn[8]) noexcept {
+    const int16x8_t b0 = vld1q_s16(bsums), b1 = vld1q_s16(bsums + 8);
+    const int16x8_t pair = vpaddq_s16(b0, b1); /* 8 x (sum of a 32-weight sub-block) */
+    const int16x8_t m = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(mn)));
+    int32x4_t acc = vmull_s16(vget_low_s16(pair), vget_low_s16(m));
+    acc = vmlal_high_s16(acc, pair, m);
+    return vaddvq_s32(acc);
+}
+
+struct Q4K {
+    using Blk = RawBlockQ4_K;
+    static constexpr bool kHasMin = true;
+    static constexpr bool kSplit = false;
+    static inline void iscales(const Blk& b, int32_t sc[16], uint8_t mn[8]) noexcept {
+        uint8_t s8[8];
+        k4_scales_mins_u8(b.scales, s8, mn);
+        for (size_t j = 0; j < 8; ++j) sc[2 * j] = sc[2 * j + 1] = s8[j];
+    }
+    static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
+    static inline float dmin(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.dmin_f16); }
+    static inline void decode(const Blk& b, size_t j, int8x16_t& q0, int8x16_t& q1) noexcept {
+        const size_t c = j / 2;
+        const uint8x16_t p0 = vld1q_u8(b.qs + c * 32), p1 = vld1q_u8(b.qs + c * 32 + 16);
+        if ((j & 1) == 0) {
+            q0 = vreinterpretq_s8_u8(vandq_u8(p0, vdupq_n_u8(0x0F)));
+            q1 = vreinterpretq_s8_u8(vandq_u8(p1, vdupq_n_u8(0x0F)));
+        } else {
+            q0 = vreinterpretq_s8_u8(vshrq_n_u8(p0, 4));
+            q1 = vreinterpretq_s8_u8(vshrq_n_u8(p1, 4));
+        }
+    }
+};
+
+struct Q5K {
+    using Blk = RawBlockQ5_K;
+    static constexpr bool kHasMin = true;
+    static constexpr bool kSplit = false;
+    static inline void iscales(const Blk& b, int32_t sc[16], uint8_t mn[8]) noexcept {
+        uint8_t s8[8];
+        k4_scales_mins_u8(b.scales, s8, mn);
+        for (size_t j = 0; j < 8; ++j) sc[2 * j] = sc[2 * j + 1] = s8[j];
+    }
+    static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
+    static inline float dmin(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.dmin_f16); }
+    static inline void decode(const Blk& b, size_t j, int8x16_t& q0, int8x16_t& q1) noexcept {
+        const size_t c = j / 2;
+        const uint8x16_t p0 = vld1q_u8(b.qs + c * 32), p1 = vld1q_u8(b.qs + c * 32 + 16);
+        const uint8x16_t bit = vdupq_n_u8(static_cast<uint8_t>(1u << j));
+        const uint8x16_t sixteen = vdupq_n_u8(16);
+        const uint8x16_t hb0 = vandq_u8(vtstq_u8(vld1q_u8(b.qh), bit), sixteen);
+        const uint8x16_t hb1 = vandq_u8(vtstq_u8(vld1q_u8(b.qh + 16), bit), sixteen);
+        if ((j & 1) == 0) {
+            q0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(p0, vdupq_n_u8(0x0F)), hb0));
+            q1 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(p1, vdupq_n_u8(0x0F)), hb1));
+        } else {
+            q0 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(p0, 4), hb0));
+            q1 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(p1, 4), hb1));
+        }
+    }
+};
+
+struct Q6K {
+    using Blk = RawBlockQ6_K;
+    static constexpr bool kHasMin = false;
+    static constexpr bool kSplit = true;
+    static inline void iscales(const Blk& b, int32_t sc[16], uint8_t*) noexcept {
+        /* Sub-block j (32 weights) = half nh = j/4, group k = j%4; its two 16-weight halves
+         * use scales[nh*8 + 2k] and scales[nh*8 + 2k + 1], i.e. scales[2j] and scales[2j+1]. */
+        for (size_t i = 0; i < 16; ++i) sc[i] = b.scales[i];
+    }
+    static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
+    static inline float dmin(const Blk&) noexcept { return 0.0f; }
+    static inline int8x16_t half(const Blk& b, size_t nh, size_t k, size_t h) noexcept {
+        const uint8x16_t qhv = vld1q_u8(b.qh + nh * 32 + h * 16);
+        const uint8x16_t l = vld1q_u8(b.ql + nh * 64 + (k & 1) * 32 + h * 16);
+        const uint8x16_t lo = (k < 2) ? vandq_u8(l, vdupq_n_u8(0x0F)) : vshrq_n_u8(l, 4);
+        uint8x16_t hi;
+        switch (k) {
+            case 0: hi = vandq_u8(qhv, vdupq_n_u8(0x03)); break;
+            case 1: hi = vandq_u8(vshrq_n_u8(qhv, 2), vdupq_n_u8(0x03)); break;
+            case 2: hi = vandq_u8(vshrq_n_u8(qhv, 4), vdupq_n_u8(0x03)); break;
+            default: hi = vshrq_n_u8(qhv, 6); break;
+        }
+        return vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, vshlq_n_u8(hi, 4))), vdupq_n_s8(32));
+    }
+    static inline void decode(const Blk& b, size_t j, int8x16_t& q0, int8x16_t& q1) noexcept {
+        q0 = half(b, j / 4, j % 4, 0);
+        q1 = half(b, j / 4, j % 4, 1);
+    }
+};
+
+struct Q3K {
+    using Blk = RawBlockQ3_K;
+    static constexpr bool kHasMin = false;
+    static constexpr bool kSplit = true;
+    static inline void iscales(const Blk& b, int32_t sc[16], uint8_t*) noexcept {
+        int8_t s8[16];
+        unpack_q3_k_scales_neon(b.scales, s8);
+        for (size_t i = 0; i < 16; ++i) sc[i] = s8[i];
+    }
+    static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
+    static inline float dmin(const Blk&) noexcept { return 0.0f; }
+    static inline uint8x16_t two_bits(uint8x16_t v, size_t grp) noexcept {
+        switch (grp) {
+            case 0: return vandq_u8(v, vdupq_n_u8(0x03));
+            case 1: return vandq_u8(vshrq_n_u8(v, 2), vdupq_n_u8(0x03));
+            case 2: return vandq_u8(vshrq_n_u8(v, 4), vdupq_n_u8(0x03));
+            default: return vshrq_n_u8(v, 6);
+        }
+    }
+    static inline void decode(const Blk& b, size_t k, int8x16_t& q0, int8x16_t& q1) noexcept {
+        const size_t nh = k / 4, grp = k % 4;
+        const uint8x16_t mv = vdupq_n_u8(static_cast<uint8_t>(1u << k));
+        const uint8x16_t four = vdupq_n_u8(4);
+        const uint8x16_t lo0 = two_bits(vld1q_u8(b.qs + nh * 32), grp);
+        const uint8x16_t lo1 = two_bits(vld1q_u8(b.qs + nh * 32 + 16), grp);
+        q0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo0, vandq_u8(vtstq_u8(vld1q_u8(b.hmask), mv), four))), vdupq_n_s8(4));
+        q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo1, vandq_u8(vtstq_u8(vld1q_u8(b.hmask + 16), mv), four))), vdupq_n_s8(4));
+    }
+};
+
+inline int32x4_t dot16_base(int32x4_t acc, int8x16_t a, int8x16_t b) noexcept {
+    acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(a), vget_low_s8(b)));
+    return vpadalq_s16(acc, vmull_high_s8(a, b));
+}
+#if JXVGPU_NEON_HAS_DOTPROD_VARIANT
+JXVGPU_NEON_DOTPROD_FN inline int32x4_t dot16_sdot(int32x4_t acc, int8x16_t a, int8x16_t b) noexcept {
+    return vdotq_s32(acc, a, b);
+}
+#endif
+
+#define JXVGPU_Q8K_STEP(J, DOT16)                                                                  \
+    {                                                                                              \
+            int8x16_t x0[S], x1[S];                                                                \
+            for (size_t s = 0; s < S; ++s) {                                                       \
+                x0[s] = vld1q_s8(xs[s][b].qs + (J) * 32);                                            \
+                x1[s] = vld1q_s8(xs[s][b].qs + (J) * 32 + 16);                                       \
+            }                                                                                      \
+            for (size_t r = 0; r < R; ++r) {                                                       \
+                int8x16_t q0, q1;                                                                  \
+                T::decode(rows[r][b], (J), q0, q1);                                                  \
+                for (size_t s = 0; s < S; ++s) {                                                   \
+                    if (T::kSplit) {                                                               \
+                        iacc[r][s] = vmlaq_n_s32(iacc[r][s], DOT16(vdupq_n_s32(0), q0, x0[s]), sc[r][2 * (J)]); \
+                        iacc[r][s] = vmlaq_n_s32(iacc[r][s], DOT16(vdupq_n_s32(0), q1, x1[s]), sc[r][2 * (J) + 1]); \
+                    } else {                                                                       \
+                        const int32x4_t g = DOT16(DOT16(vdupq_n_s32(0), q0, x0[s]), q1, x1[s]);    \
+                        iacc[r][s] = vmlaq_n_s32(iacc[r][s], g, sc[r][2 * (J)]);                     \
+                    }                                                                              \
+                }                                                                                  \
+            }                                                                                      \
+    }
+
+#define JXVGPU_DEFINE_Q8K_TILE(NAME, ATTR, DOT16)                                                  \
+template <typename T, size_t R, size_t S>                                                         \
+ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_k_block_t* const* xs,\
+                      size_t nsb, float* const* outs) noexcept {                                  \
+    float facc[R][S];                                                                              \
+    for (size_t r = 0; r < R; ++r)                                                                 \
+        for (size_t s = 0; s < S; ++s) facc[r][s] = 0.0f;                                          \
+    for (size_t b = 0; b < nsb; ++b) {                                                             \
+        int32_t sc[R][16];                                                                         \
+        uint8_t mn[R][8];                                                                          \
+        for (size_t r = 0; r < R; ++r) T::iscales(rows[r][b], sc[r], mn[r]);                       \
+        int32x4_t iacc[R][S];                                                                      \
+        for (size_t r = 0; r < R; ++r)                                                             \
+            for (size_t s = 0; s < S; ++s) iacc[r][s] = vdupq_n_s32(0);                            \
+        JXVGPU_Q8K_STEP(0, DOT16) JXVGPU_Q8K_STEP(1, DOT16) JXVGPU_Q8K_STEP(2, DOT16)          \
+        JXVGPU_Q8K_STEP(3, DOT16) JXVGPU_Q8K_STEP(4, DOT16) JXVGPU_Q8K_STEP(5, DOT16)          \
+        JXVGPU_Q8K_STEP(6, DOT16) JXVGPU_Q8K_STEP(7, DOT16)                                    \
+        for (size_t r = 0; r < R; ++r) {                                                           \
+            const float dw = T::d(rows[r][b]);                                                     \
+            const float mw = T::kHasMin ? T::dmin(rows[r][b]) : 0.0f;                              \
+            for (size_t s = 0; s < S; ++s) {                                                       \
+                const float dy = xs[s][b].d;                                                       \
+                float v = dw * dy * static_cast<float>(vaddvq_s32(iacc[r][s]));                    \
+                if (T::kHasMin) v -= mw * dy * static_cast<float>(bsums_dot_mins(xs[s][b].bsums, mn[r])); \
+                facc[r][s] += v;                                                                   \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+    for (size_t r = 0; r < R; ++r)                                                                 \
+        for (size_t s = 0; s < S; ++s) outs[s][r] = facc[r][s];                                    \
+}
+
+#define JXVGPU_DEFINE_Q8K_DRIVER(NAME, ATTR, TILE)                                                 \
+template <typename T>                                                                             \
+ATTR inline void NAME(const typename T::Blk* base, const jxvgpu_act_q8_k_block_t* qx, float* out, \
+                      size_t seq_len, size_t out_rows, size_t nsb, size_t out_stride) noexcept {  \
+    for (size_t s0 = 0; s0 < seq_len; s0 += 4) {                                                   \
+        const size_t sn = std::min<size_t>(4, seq_len - s0);                                       \
+        const jxvgpu_act_q8_k_block_t* xs[4] = {nullptr, nullptr, nullptr, nullptr};              \
+        for (size_t s = 0; s < sn; ++s) xs[s] = qx + (s0 + s) * nsb;                               \
+        for (size_t r0 = 0; r0 < out_rows; r0 += 4) {                                              \
+            const size_t rn = std::min<size_t>(4, out_rows - r0);                                  \
+            const typename T::Blk* rows[4] = {nullptr, nullptr, nullptr, nullptr};                \
+            for (size_t r = 0; r < rn; ++r) rows[r] = base + (r0 + r) * nsb;                       \
+            float* outs[4] = {nullptr, nullptr, nullptr, nullptr};                                 \
+            for (size_t s = 0; s < sn; ++s) outs[s] = out + (s0 + s) * out_stride + r0;            \
+            if (rn == 4 && sn == 4) TILE<T, 4, 4>(rows, xs, nsb, outs);                            \
+            else if (rn == 4 && sn == 1) TILE<T, 4, 1>(rows, xs, nsb, outs);                       \
+            else if (rn == 4 && sn == 2) TILE<T, 4, 2>(rows, xs, nsb, outs);                       \
+            else if (rn == 4 && sn == 3) TILE<T, 4, 3>(rows, xs, nsb, outs);                       \
+            else {                                                                                 \
+                for (size_t r = 0; r < rn; ++r)                                                    \
+                    for (size_t s = 0; s < sn; ++s) {                                              \
+                        const typename T::Blk* one_row[1] = {rows[r]};                             \
+                        const jxvgpu_act_q8_k_block_t* one_x[1] = {xs[s]};                         \
+                        float* one_out[1] = {outs[s] + r};                                         \
+                        TILE<T, 1, 1>(one_row, one_x, nsb, one_out);                               \
+                    }                                                                              \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+}
+
+JXVGPU_DEFINE_Q8K_TILE(tile_base, , dot16_base)
+JXVGPU_DEFINE_Q8K_DRIVER(gemm_base, , tile_base)
+#if JXVGPU_NEON_HAS_DOTPROD_VARIANT
+JXVGPU_DEFINE_Q8K_TILE(tile_sdot, JXVGPU_NEON_DOTPROD_FN, dot16_sdot)
+JXVGPU_DEFINE_Q8K_DRIVER(gemm_sdot, JXVGPU_NEON_DOTPROD_FN, tile_sdot)
+#endif
+
+template <typename T>
+jxvgpu_status_t gemm(const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
+                     size_t seq_len, size_t out_rows, size_t nsb, size_t out_stride) noexcept {
+    if (out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, nsb, sizeof(typename T::Blk)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, nsb, sizeof(jxvgpu_act_q8_k_block_t)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w == nullptr || (nsb > 0 && qx == nullptr) || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    const auto* base = static_cast<const typename T::Blk*>(w);
+#if JXVGPU_NEON_HAS_DOTPROD_VARIANT
+    if (neon_cpu_has_dotprod()) {
+        gemm_sdot<T>(base, qx, out, seq_len, out_rows, nsb, out_stride);
+        return JXVGPU_STATUS_OK;
+    }
+#endif
+    gemm_base<T>(base, qx, out, seq_len, out_rows, nsb, out_stride);
+    return JXVGPU_STATUS_OK;
+}
+
+} // namespace jxvgpu_neon_q8k
+#endif
+
+extern "C" {
+
+jxvgpu_status_t jxvgpu_quantize_act_q8_k_f32_neon(
+    const float* x, jxvgpu_act_q8_k_block_t* out_blocks, size_t num_blocks
+) {
+#if JXVGPU_HAS_ARM_NEON_TU
+    if (num_blocks == 0) return JXVGPU_STATUS_OK;
+    if (x == nullptr || out_blocks == nullptr) return JXVGPU_STATUS_INVALID_ARG;
+    for (size_t b = 0; b < num_blocks; ++b) {
+        const float* xb = x + b * 256;
+        float32x4_t vmax = vdupq_n_f32(0.0f);
+        for (size_t j = 0; j < 256; j += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xb + j)));
+        const float amax = vmaxvq_f32(vmax);
+        jxvgpu_act_q8_k_block_t& y = out_blocks[b];
+        if (!(amax > 0.0f)) {
+            y.d = 0.0f;
+            std::memset(y.qs, 0, sizeof(y.qs));
+            std::memset(y.bsums, 0, sizeof(y.bsums));
+            continue;
+        }
+        float maxv = 0.0f; /* first element with |x| == amax, keeping its sign (as the scalar kernel) */
+        for (size_t j = 0; j < 256; ++j) {
+            if (std::fabs(xb[j]) == amax) { maxv = xb[j]; break; }
+        }
+        const float iscale = -127.0f / maxv;
+        const int32x4_t hi = vdupq_n_s32(127);
+        for (size_t j = 0; j < 256; j += 16) {
+            int32x4_t v[4];
+            for (size_t k = 0; k < 4; ++k) {
+                v[k] = vminq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j + 4 * k), iscale)), hi);
+            }
+            const int16x8_t a = vcombine_s16(vqmovn_s32(v[0]), vqmovn_s32(v[1]));
+            const int16x8_t c = vcombine_s16(vqmovn_s32(v[2]), vqmovn_s32(v[3]));
+            const int8x16_t q = vcombine_s8(vqmovn_s16(a), vqmovn_s16(c));
+            vst1q_s8(y.qs + j, q);
+            y.bsums[j / 16] = static_cast<int16_t>(vaddlvq_s8(q));
+        }
+        y.d = 1.0f / iscale;
+    }
+    return JXVGPU_STATUS_OK;
+#else
+    (void)x; (void)out_blocks; (void)num_blocks;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+#define JXVGPU_Q8K_NEON_ENTRIES(FMT, TR)                                                           \
+jxvgpu_status_t jxvgpu_kernel_matvec_##FMT##_q8_k_neon(                                            \
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out, size_t out_rows, size_t blocks_per_row) { \
+    JXVGPU_Q8K_NEON_CALL(TR, w, qx, out, 1, out_rows, blocks_per_row, out_rows)                    \
+}                                                                                                  \
+jxvgpu_status_t jxvgpu_kernel_matmul_##FMT##_q8_k_neon(                                            \
+    const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,                                  \
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {                    \
+    JXVGPU_Q8K_NEON_CALL(TR, w, qx, out, seq_len, out_rows, blocks_per_row, out_stride)            \
+}
+
+#if JXVGPU_HAS_ARM_NEON_TU
+#define JXVGPU_Q8K_NEON_CALL(TR, w, qx, out, seq, rows, bpr, stride) \
+    return jxvgpu_neon_q8k::gemm<jxvgpu_neon_q8k::TR>(w, qx, out, seq, rows, bpr, stride);
+#else
+#define JXVGPU_Q8K_NEON_CALL(TR, w, qx, out, seq, rows, bpr, stride) \
+    (void)w; (void)qx; (void)out; (void)(seq); (void)(rows); (void)(bpr); (void)(stride); \
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+
+JXVGPU_Q8K_NEON_ENTRIES(q4_k, Q4K)
+JXVGPU_Q8K_NEON_ENTRIES(q5_k, Q5K)
+JXVGPU_Q8K_NEON_ENTRIES(q6_k, Q6K)
+JXVGPU_Q8K_NEON_ENTRIES(q3_k, Q3K)
 
 } // extern "C"
