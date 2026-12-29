@@ -2212,6 +2212,28 @@ inline void k4_scales_mins_u8(const uint8_t packed[12], uint8_t sc[8], uint8_t m
     std::memcpy(mn, u + 2, 8);
 }
 
+/* Vector form of k4_scales_mins_u8: reads 16 bytes at `packed` (the 12 scale bytes plus 4
+ * bytes of the quants that follow inside the block) and never goes through memory. */
+inline void k4_scales_mins_v(const uint8_t* packed, uint8x8_t& sc, uint8x8_t& mn) noexcept {
+    const uint8x16_t v = vld1q_u8(packed);
+    const uint8x8_t a = vget_low_u8(v), b = vget_high_u8(v);
+    const uint8x8_t low = vand_u8(a, vdup_n_u8(63));             /* sc0..3 | m0..3 */
+    const uint8x8_t a6 = vshl_n_u8(vshr_n_u8(a, 6), 4);           /* top bits of q0..7 at 4..5 */
+    const uint8x8_t sc_hi = vorr_u8(vand_u8(b, vdup_n_u8(0x0F)), a6); /* lanes 0..3: sc4..7 */
+    const uint8x8_t m_hi = vorr_u8(vshr_n_u8(b, 4), vext_u8(a6, a6, 4)); /* lanes 0..3: m4..7 */
+    sc = vreinterpret_u8_u32(vzip1_u32(vreinterpret_u32_u8(low), vreinterpret_u32_u8(sc_hi)));
+    mn = vext_u8(low, m_hi, 4);
+}
+
+inline int32_t bsums_dot_mins_v(const int16_t bsums[16], uint8x8_t mn) noexcept {
+    const int16x8_t b0 = vld1q_s16(bsums), b1 = vld1q_s16(bsums + 8);
+    const int16x8_t pair = vpaddq_s16(b0, b1);
+    const int16x8_t m = vreinterpretq_s16_u16(vmovl_u8(mn));
+    int32x4_t acc = vmull_s16(vget_low_s16(pair), vget_low_s16(m));
+    acc = vmlal_high_s16(acc, pair, m);
+    return vaddvq_s32(acc);
+}
+
 /* Sum over the 16 bsums of a Q8_K block weighted by the 8 sub-block mins (two bsums each). */
 inline int32_t bsums_dot_mins(const int16_t bsums[16], const uint8_t mn[8]) noexcept {
     const int16x8_t b0 = vld1q_s16(bsums), b1 = vld1q_s16(bsums + 8);
@@ -2230,6 +2252,13 @@ struct Q4K {
         uint8_t s8[8];
         k4_scales_mins_u8(b.scales, s8, mn);
         for (size_t j = 0; j < 8; ++j) sc[2 * j] = sc[2 * j + 1] = s8[j];
+    }
+    static inline void iscales_v(const Blk& b, int32x4_t scv[4], uint8x8_t& mn) noexcept {
+        uint8x8_t s8;
+        k4_scales_mins_v(b.scales, s8, mn);
+        const uint16x8_t w = vmovl_u8(s8);
+        scv[0] = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w)));
+        scv[1] = vreinterpretq_s32_u32(vmovl_high_u16(w));
     }
     static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
     static inline float dmin(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.dmin_f16); }
@@ -2254,6 +2283,13 @@ struct Q5K {
         uint8_t s8[8];
         k4_scales_mins_u8(b.scales, s8, mn);
         for (size_t j = 0; j < 8; ++j) sc[2 * j] = sc[2 * j + 1] = s8[j];
+    }
+    static inline void iscales_v(const Blk& b, int32x4_t scv[4], uint8x8_t& mn) noexcept {
+        uint8x8_t s8;
+        k4_scales_mins_v(b.scales, s8, mn);
+        const uint16x8_t w = vmovl_u8(s8);
+        scv[0] = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w)));
+        scv[1] = vreinterpretq_s32_u32(vmovl_high_u16(w));
     }
     static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
     static inline float dmin(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.dmin_f16); }
@@ -2283,20 +2319,30 @@ struct Q6K {
          * use scales[nh*8 + 2k] and scales[nh*8 + 2k + 1], i.e. scales[2j] and scales[2j+1]. */
         for (size_t i = 0; i < 16; ++i) sc[i] = b.scales[i];
     }
+    static inline void iscales_v(const Blk& b, int32x4_t scv[4], uint8x8_t&) noexcept {
+        const int8x16_t v = vld1q_s8(b.scales);
+        const int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
+        scv[0] = vmovl_s16(vget_low_s16(lo));
+        scv[1] = vmovl_high_s16(lo);
+        scv[2] = vmovl_s16(vget_low_s16(hi));
+        scv[3] = vmovl_high_s16(hi);
+    }
     static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
     static inline float dmin(const Blk&) noexcept { return 0.0f; }
+    /* 6-bit weights minus 32; the two high bits are shifted straight into bits 4..5. */
     static inline int8x16_t half(const Blk& b, size_t nh, size_t k, size_t h) noexcept {
         const uint8x16_t qhv = vld1q_u8(b.qh + nh * 32 + h * 16);
         const uint8x16_t l = vld1q_u8(b.ql + nh * 64 + (k & 1) * 32 + h * 16);
         const uint8x16_t lo = (k < 2) ? vandq_u8(l, vdupq_n_u8(0x0F)) : vshrq_n_u8(l, 4);
+        const uint8x16_t m30 = vdupq_n_u8(0x30);
         uint8x16_t hi;
         switch (k) {
-            case 0: hi = vandq_u8(qhv, vdupq_n_u8(0x03)); break;
-            case 1: hi = vandq_u8(vshrq_n_u8(qhv, 2), vdupq_n_u8(0x03)); break;
-            case 2: hi = vandq_u8(vshrq_n_u8(qhv, 4), vdupq_n_u8(0x03)); break;
-            default: hi = vshrq_n_u8(qhv, 6); break;
+            case 0: hi = vandq_u8(vshlq_n_u8(qhv, 4), m30); break;
+            case 1: hi = vandq_u8(vshlq_n_u8(qhv, 2), m30); break;
+            case 2: hi = vandq_u8(qhv, m30); break;
+            default: hi = vshrq_n_u8(vandq_u8(qhv, vdupq_n_u8(0xC0)), 2); break;
         }
-        return vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, vshlq_n_u8(hi, 4))), vdupq_n_s8(32));
+        return vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, hi)), vdupq_n_s8(32));
     }
     static inline void decode(const Blk& b, size_t j, int8x16_t& q0, int8x16_t& q1) noexcept {
         q0 = half(b, j / 4, j % 4, 0);
@@ -2312,6 +2358,16 @@ struct Q3K {
         int8_t s8[16];
         unpack_q3_k_scales_neon(b.scales, s8);
         for (size_t i = 0; i < 16; ++i) sc[i] = s8[i];
+    }
+    static inline void iscales_v(const Blk& b, int32x4_t scv[4], uint8x8_t&) noexcept {
+        int8_t s8[16];
+        unpack_q3_k_scales_neon(b.scales, s8);
+        const int8x16_t v = vld1q_s8(s8);
+        const int16x8_t lo = vmovl_s8(vget_low_s8(v)), hi = vmovl_high_s8(v);
+        scv[0] = vmovl_s16(vget_low_s16(lo));
+        scv[1] = vmovl_high_s16(lo);
+        scv[2] = vmovl_s16(vget_low_s16(hi));
+        scv[3] = vmovl_high_s16(hi);
     }
     static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
     static inline float dmin(const Blk&) noexcept { return 0.0f; }
@@ -2356,11 +2412,13 @@ JXVGPU_NEON_DOTPROD_FN inline int32x4_t dot16_sdot(int32x4_t acc, int8x16_t a, i
                 T::decode(rows[r][b], (J), q0, q1);                                                  \
                 for (size_t s = 0; s < S; ++s) {                                                   \
                     if (T::kSplit) {                                                               \
-                        iacc[r][s] = vmlaq_n_s32(iacc[r][s], DOT16(vdupq_n_s32(0), q0, x0[s]), sc[r][2 * (J)]); \
-                        iacc[r][s] = vmlaq_n_s32(iacc[r][s], DOT16(vdupq_n_s32(0), q1, x1[s]), sc[r][2 * (J) + 1]); \
+                        iacc[r][s] = vmlaq_laneq_s32(iacc[r][s], DOT16(vdupq_n_s32(0), q0, x0[s]),   \
+                                                     scv[r][(2 * (J)) / 4], (2 * (J)) % 4);          \
+                        iacc[r][s] = vmlaq_laneq_s32(iacc[r][s], DOT16(vdupq_n_s32(0), q1, x1[s]),   \
+                                                     scv[r][(2 * (J) + 1) / 4], (2 * (J) + 1) % 4);  \
                     } else {                                                                       \
                         const int32x4_t g = DOT16(DOT16(vdupq_n_s32(0), q0, x0[s]), q1, x1[s]);    \
-                        iacc[r][s] = vmlaq_n_s32(iacc[r][s], g, sc[r][2 * (J)]);                     \
+                        iacc[r][s] = vmlaq_laneq_s32(iacc[r][s], g, scv[r][(J) / 4], (J) % 4);     \
                     }                                                                              \
                 }                                                                                  \
             }                                                                                      \
@@ -2374,9 +2432,9 @@ ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_k_
     for (size_t r = 0; r < R; ++r)                                                                 \
         for (size_t s = 0; s < S; ++s) facc[r][s] = 0.0f;                                          \
     for (size_t b = 0; b < nsb; ++b) {                                                             \
-        int32_t sc[R][16];                                                                         \
-        uint8_t mn[R][8];                                                                          \
-        for (size_t r = 0; r < R; ++r) T::iscales(rows[r][b], sc[r], mn[r]);                       \
+        int32x4_t scv[R][4];                                                                       \
+        uint8x8_t mn[R];                                                                           \
+        for (size_t r = 0; r < R; ++r) T::iscales_v(rows[r][b], scv[r], mn[r]);                    \
         int32x4_t iacc[R][S];                                                                      \
         for (size_t r = 0; r < R; ++r)                                                             \
             for (size_t s = 0; s < S; ++s) iacc[r][s] = vdupq_n_s32(0);                            \
@@ -2389,7 +2447,7 @@ ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_k_
             for (size_t s = 0; s < S; ++s) {                                                       \
                 const float dy = xs[s][b].d;                                                       \
                 float v = dw * dy * static_cast<float>(vaddvq_s32(iacc[r][s]));                    \
-                if (T::kHasMin) v -= mw * dy * static_cast<float>(bsums_dot_mins(xs[s][b].bsums, mn[r])); \
+                if (T::kHasMin) v -= mw * dy * static_cast<float>(bsums_dot_mins_v(xs[s][b].bsums, mn[r])); \
                 facc[r][s] += v;                                                                   \
             }                                                                                      \
         }                                                                                          \
