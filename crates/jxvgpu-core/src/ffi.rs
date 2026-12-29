@@ -737,6 +737,46 @@ extern "C" {
     ) -> i32;
 
     // ABI 0.13.0 AVX2 packed rows-in-lanes Q4_0 kernels (same layout as the VNNI packed kernels)
+    fn jxvgpu_kernel_matvec_q6_k_q8_k_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        superblocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q6_k_q8_k_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        superblocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q4_k_q8_k_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        superblocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q4_k_q8_k_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        superblocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_repack_neon_q4_k(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> i32;
     fn jxvgpu_kernel_matvec_q4_0_q8_0_neon_packed(
         w_packed: *const core::ffi::c_void,
         qx: *const ActQ8_0Block,
@@ -4770,6 +4810,135 @@ impl CppKernelBridge {
 
     /// `Q4_0 × ActQ8_0` GEMV over packed rows-in-lanes weights using 256-bit AVX2
     /// (`into_vnni_packed` layout; no AVX-512 required).
+    /// `Q6_K × ActQ8_K` GEMV over the AArch64 packed layout (rows in lanes, 16-row groups).
+    pub fn matvec_q6_k_q8_k_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if out.len() % 16 != 0 {
+            return Err(JxError::InvalidArgument(
+                "matvec_q6_k_q8_k_neon_packed: out rows must be a multiple of 16".into(),
+            ));
+        }
+        Self::matvec_q8_k_impl(
+            w_packed,
+            qx,
+            out,
+            210,
+            true,
+            "matvec_q6_k_q8_k_neon_packed",
+            jxvgpu_kernel_matvec_q6_k_q8_k_neon_packed,
+            jxvgpu_kernel_matvec_q6_k_q8_k_neon_packed,
+        )
+    }
+
+    /// `Q6_K × ActQ8_K` batched GEMM over the AArch64 packed layout.
+    pub fn matmul_q6_k_q8_k_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        if out_rows % 16 != 0 {
+            return Err(JxError::InvalidArgument(
+                "matmul_q6_k_q8_k_neon_packed: out rows must be a multiple of 16".into(),
+            ));
+        }
+        Self::matmul_q8_k_impl(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            210,
+            true,
+            "matmul_q6_k_q8_k_neon_packed",
+            jxvgpu_kernel_matmul_q6_k_q8_k_neon_packed,
+            jxvgpu_kernel_matmul_q6_k_q8_k_neon_packed,
+        )
+    }
+
+    /// `Q4_K × ActQ8_K` GEMV over the AArch64 packed layout (rows in lanes, 148 bytes per row
+    /// per super-block, 16-row groups).
+    pub fn matvec_q4_k_q8_k_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if out.len() % 16 != 0 {
+            return Err(JxError::InvalidArgument(
+                "matvec_q4_k_q8_k_neon_packed: out rows must be a multiple of 16".into(),
+            ));
+        }
+        Self::matvec_q8_k_impl(
+            w_packed,
+            qx,
+            out,
+            148,
+            true,
+            "matvec_q4_k_q8_k_neon_packed",
+            jxvgpu_kernel_matvec_q4_k_q8_k_neon_packed,
+            jxvgpu_kernel_matvec_q4_k_q8_k_neon_packed,
+        )
+    }
+
+    /// `Q4_K × ActQ8_K` batched GEMM over the AArch64 packed layout.
+    pub fn matmul_q4_k_q8_k_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        if out_rows % 16 != 0 {
+            return Err(JxError::InvalidArgument(
+                "matmul_q4_k_q8_k_neon_packed: out rows must be a multiple of 16".into(),
+            ));
+        }
+        Self::matmul_q8_k_impl(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            148,
+            true,
+            "matmul_q4_k_q8_k_neon_packed",
+            jxvgpu_kernel_matmul_q4_k_q8_k_neon_packed,
+            jxvgpu_kernel_matmul_q4_k_q8_k_neon_packed,
+        )
+    }
+
+    /// Repacks 16-row groups `[rg_begin, rg_end)` of Q4_K into the AArch64 packed layout.
+    pub fn repack_neon_q4_k(
+        src: &[u8],
+        dst: &mut [u8],
+        row_bytes: usize,
+        superblocks_per_row: usize,
+        rg_begin: usize,
+        rg_end: usize,
+    ) -> JxResult<()> {
+        Self::run_repack_vnni(
+            src,
+            dst,
+            row_bytes,
+            superblocks_per_row,
+            256,
+            144,
+            2368,
+            rg_begin,
+            rg_end,
+            "repack_neon_q4_k",
+            jxvgpu_repack_neon_q4_k,
+        )
+    }
+
     /// `Q4_0 × ActQ8_0` GEMV over the AArch64 packed layout (4-row interleave, SDOT by element).
     pub fn matvec_q4_0_q8_0_neon_packed(
         w_packed: &[u8],
