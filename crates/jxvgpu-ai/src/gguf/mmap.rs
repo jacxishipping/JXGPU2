@@ -151,23 +151,7 @@ impl MmapFile {
 
             let fd = file.as_raw_fd();
             // SAFETY: `fd` is a valid read-only descriptor; mapping `len` bytes read-only private.
-            // On Linux, MAP_POPULATE pre-faults the page tables during load so the first
-            // forward pass (prompt prefill) does not pay ~150k minor page faults on a 600 MB
-            // model; llama.cpp hides the same cost behind its warmup run.
-            #[cfg(target_os = "linux")]
-            const MAP_POPULATE: i32 = 0x8000;
-            #[cfg(not(target_os = "linux"))]
-            const MAP_POPULATE: i32 = 0;
-            let ptr = unsafe {
-                mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    PROT_READ,
-                    MAP_PRIVATE | MAP_POPULATE,
-                    fd,
-                    0,
-                )
-            };
+            let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, fd, 0) };
             if ptr == MAP_FAILED || ptr.is_null() {
                 return Err(JxError::Io(std::io::Error::last_os_error()));
             }
