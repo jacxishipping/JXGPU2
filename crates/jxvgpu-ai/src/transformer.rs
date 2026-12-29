@@ -600,6 +600,9 @@ impl TransformerModel {
         let inter = self.config.intermediate_dim;
         let head_dim = self.config.head_dim();
         let eps = self.config.rms_norm_eps;
+        let mut profile = [std::time::Duration::ZERO; 7]; // TEMP-PROF
+        let mut timer = std::time::Instant::now(); // TEMP-PROF
+        macro_rules! lap { ($i:expr) => { profile[$i] += timer.elapsed(); timer = std::time::Instant::now(); }; } // TEMP-PROF
 
         scratch.prepare(seq_len, h, kv_dim, inter);
 
@@ -627,6 +630,7 @@ impl TransformerModel {
                 )?;
             }
 
+            lap!(0); // TEMP-PROF
             // Q, K, V projections (fused into 1 quantization + 1 barrier on single-token decode)
             if seq_len == 1 {
                 QuantizedWeightMatrix::linear_forward_triple_vec(
@@ -663,6 +667,7 @@ impl TransformerModel {
                     Some(&self.executor),
                 )?;
             }
+            lap!(1); // TEMP-PROF
             if let Some(bq) = &layer.bq {
                 for s in 0..seq_len {
                     let row = &mut scratch.q[s * h..(s + 1) * h];
@@ -716,6 +721,7 @@ impl TransformerModel {
                 Some(&self.executor),
             )?;
 
+            lap!(2); // TEMP-PROF
             // Output projection + residual connection
             layer.wo.linear_forward(
                 &scratch.attn_out,
@@ -724,6 +730,7 @@ impl TransformerModel {
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
+            lap!(3); // TEMP-PROF
             for i in 0..(seq_len * h) {
                 scratch.hidden[i] += scratch.proj_out[i];
             }
@@ -738,6 +745,7 @@ impl TransformerModel {
                 )?;
             }
 
+            lap!(0); // TEMP-PROF
             // SwiGLU FFN: silu(gate(x)) * up(x) -> down (fused into 1 barrier on single-token decode)
             if seq_len == 1 {
                 QuantizedWeightMatrix::linear_forward_swiglu_vec(
@@ -771,6 +779,7 @@ impl TransformerModel {
                 );
             }
 
+            lap!(4); // TEMP-PROF
             layer.w_down.linear_forward(
                 &scratch.gate_buf,
                 seq_len,
@@ -778,6 +787,7 @@ impl TransformerModel {
                 &self.dispatcher,
                 Some(&self.executor),
             )?;
+            lap!(5); // TEMP-PROF
             for i in 0..(seq_len * h) {
                 scratch.hidden[i] += scratch.proj_out[i];
             }
@@ -792,6 +802,7 @@ impl TransformerModel {
             eps,
         )?;
 
+        lap!(0); // TEMP-PROF
         self.lm_head.linear_forward(
             &scratch.final_normed[..h],
             1,
@@ -799,6 +810,29 @@ impl TransformerModel {
             &self.dispatcher,
             Some(&self.executor),
         )?;
+        lap!(6); // TEMP-PROF
+        {
+            // TEMP-PROF-BLOCK-BEGIN
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static ACC: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+            if seq_len == 1 && start_pos >= 8 {
+                for i in 0..7 { ACC[i].fetch_add(profile[i].as_nanos() as u64, Ordering::Relaxed); }
+                ACC[7].fetch_add(1, Ordering::Relaxed);
+            }
+            if seq_len > 1 || start_pos == 7 {
+                for v in &jxvgpu_scheduler::TEMP_PROF_FJ { v.store(0, Ordering::Relaxed); }
+            }
+            if seq_len > 1 {
+                eprintln!("PROFILE prefill seq={seq_len} us: norm={} qkv={} attn={} out={} gateup={} down={} head={}", profile[0].as_micros(), profile[1].as_micros(), profile[2].as_micros(), profile[3].as_micros(), profile[4].as_micros(), profile[5].as_micros(), profile[6].as_micros());
+            }
+            if seq_len == 1 && start_pos == 50 {
+                let n = ACC[7].load(Ordering::Relaxed).max(1);
+                let g = |i: usize| ACC[i].load(Ordering::Relaxed) / n / 1000;
+                let fj = &jxvgpu_scheduler::TEMP_PROF_FJ;
+                eprintln!("PROFILE decode avg us/token over {n}: norm={} qkv={} attn={} out={} gateup={} down={} head={} total={} | fj join wait us/token={} calls/token={} parks/token={:.1}", g(0), g(1), g(2), g(3), g(4), g(5), g(6), (0..7).map(g).sum::<u64>(), fj[0].load(Ordering::Relaxed) / n / 1000, fj[1].load(Ordering::Relaxed) / n, fj[2].load(Ordering::Relaxed) as f64 / n as f64);
+            }
+            // TEMP-PROF-BLOCK-END
+        }
         Ok(())
     }
 

@@ -177,6 +177,8 @@ impl ParallelExecutor {
                 }
                 impl Drop for ForkJoinJoinGuard<'_> {
                     fn drop(&mut self) {
+                        let t0 = Instant::now(); // TEMP-PROF
+                        let mut parked = false; // TEMP-PROF
                         let mut spins = 0u32;
                         while self.fj.remaining.load(Ordering::Acquire) != 0 {
                             if spins < 512 {
@@ -184,11 +186,15 @@ impl ParallelExecutor {
                                 std::hint::spin_loop();
                             } else if let Ok(g) = self.fj.done_mu.lock() {
                                 if self.fj.remaining.load(Ordering::Acquire) != 0 {
+                                    parked = true; // TEMP-PROF
                                     let _ =
                                         self.fj.done_cvar.wait_timeout(g, Duration::from_millis(1));
                                 }
                             }
                         }
+                        crate::TEMP_PROF_FJ[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed); // TEMP-PROF
+                        crate::TEMP_PROF_FJ[1].fetch_add(1, Ordering::Relaxed); // TEMP-PROF
+                        crate::TEMP_PROF_FJ[2].fetch_add(parked as u64, Ordering::Relaxed); // TEMP-PROF
                     }
                 }
 
