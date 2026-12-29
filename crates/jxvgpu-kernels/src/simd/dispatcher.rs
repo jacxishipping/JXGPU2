@@ -658,6 +658,19 @@ impl SimdDispatcher {
         self.selected_isa == SimdTier::Avx2Fma && self.has_f16c
     }
 
+    /// Host runs the AArch64 packed Q4_0 layout (4-row interleave, SDOT by element).
+    pub fn supports_neon_packed_q4_0(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.selected_isa == SimdTier::Neon
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    }
+
     /// Dispatches packed-layout Q5_0 x ActQ8_0 GEMV (VNNI `vpdpbusd`).
     pub fn dispatch_matvec_q5_0_q8_0_vnni_packed(
         &self,
@@ -841,6 +854,9 @@ impl SimdDispatcher {
         qx: &[jxvgpu_core::ActQ8_0Block],
         out: &mut [f32],
     ) -> JxResult<()> {
+        if self.supports_neon_packed_q4_0() {
+            return CppKernelBridge::matvec_q4_0_q8_0_neon_packed(w_packed, qx, out);
+        }
         if self.supports_avx2_packed_q4_0() {
             return CppKernelBridge::matvec_q4_0_q8_0_avx2_packed(w_packed, qx, out);
         }
@@ -858,6 +874,11 @@ impl SimdDispatcher {
         out_rows: usize,
         in_cols: usize,
     ) -> JxResult<()> {
+        if self.supports_neon_packed_q4_0() {
+            return CppKernelBridge::matmul_q4_0_q8_0_neon_packed(
+                w_packed, qx, out, seq_len, out_rows, in_cols,
+            );
+        }
         if self.supports_avx2_packed_q4_0() {
             return CppKernelBridge::matmul_q4_0_q8_0_avx2_packed(
                 w_packed, qx, out, seq_len, out_rows, in_cols,

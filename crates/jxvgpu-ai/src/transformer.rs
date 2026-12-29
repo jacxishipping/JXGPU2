@@ -155,12 +155,14 @@ impl TransformerModel {
     ) -> JxResult<Self> {
         let path = path.as_ref();
         let gguf = GgufFile::open(path)?;
-        let mut cache =
-            if dispatcher.supports_vnni_packed() || dispatcher.supports_avx2_packed_q4_0() {
-                PackedCache::open(path)
-            } else {
-                None
-            };
+        let mut cache = if dispatcher.supports_vnni_packed()
+            || dispatcher.supports_avx2_packed_q4_0()
+            || dispatcher.supports_neon_packed_q4_0()
+        {
+            PackedCache::open(path)
+        } else {
+            None
+        };
         Self::from_gguf_impl(
             &gguf,
             max_seq_len_override,
