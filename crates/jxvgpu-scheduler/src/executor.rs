@@ -303,8 +303,6 @@ impl ParallelExecutor {
             fn drop(&mut self) {
                 // No-op unless the calling thread is unwinding out of its own chunk loop.
                 self.fj.cancel_unclaimed();
-                let t0 = Instant::now(); // TEMP-PROF
-                let mut parked = false; // TEMP-PROF
                 let mut spins = 0u32;
                 while self.fj.pending.load(Ordering::Acquire) != 0 {
                     if spins < self.spin_limit {
@@ -312,14 +310,10 @@ impl ParallelExecutor {
                         std::hint::spin_loop();
                     } else if let Ok(g) = self.fj.done_mu.lock() {
                         if self.fj.pending.load(Ordering::Acquire) != 0 {
-                            parked = true; // TEMP-PROF
                             let _ = self.fj.done_cvar.wait_timeout(g, Duration::from_millis(1));
                         }
                     }
                 }
-                crate::TEMP_PROF_FJ[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed); // TEMP-PROF
-                crate::TEMP_PROF_FJ[1].fetch_add(1, Ordering::Relaxed); // TEMP-PROF
-                crate::TEMP_PROF_FJ[2].fetch_add(parked as u64, Ordering::Relaxed); // TEMP-PROF
             }
         }
 
@@ -604,9 +598,11 @@ mod tests {
     fn parallel_for_dynamic_runs_every_item_exactly_once() {
         // Many more grains than workers: each participant claims grains one at a time, and no
         // item may be skipped or run twice across repeated jobs on the same slot.
-        let exec = ParallelExecutor::new(SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced));
+        let exec =
+            ParallelExecutor::new(SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced));
         const TOTAL: usize = 10_007;
-        let hits: Arc<Vec<AtomicUsize>> = Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect());
+        let hits: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect());
         for round in 1..=200usize {
             let h = Arc::clone(&hits);
             exec.parallel_for_dynamic(TOTAL, 13, move |start, end| {
@@ -626,7 +622,8 @@ mod tests {
 
     #[test]
     fn parallel_for_dynamic_joins_all_grains_before_returning_an_error() {
-        let exec = ParallelExecutor::new(SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced));
+        let exec =
+            ParallelExecutor::new(SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let ran = Arc::new(AtomicUsize::new(0));
         let (f, r) = (Arc::clone(&in_flight), Arc::clone(&ran));
@@ -658,7 +655,8 @@ mod tests {
 
     #[test]
     fn parallel_for_dynamic_survives_a_panicking_grain_on_any_thread() {
-        let exec = ParallelExecutor::new(SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced));
+        let exec =
+            ParallelExecutor::new(SchedulerConfig::for_workers(4, SchedulingPolicy::Balanced));
         for _ in 0..20 {
             let in_flight = Arc::new(AtomicUsize::new(0));
             let f = Arc::clone(&in_flight);
@@ -675,7 +673,11 @@ mod tests {
             }));
             // A panic on a worker surfaces as Err; a panic on the calling thread unwinds.
             assert!(!matches!(outcome, Ok(Ok(()))));
-            assert_eq!(in_flight.load(Ordering::SeqCst), 0, "a grain outlived the call");
+            assert_eq!(
+                in_flight.load(Ordering::SeqCst),
+                0,
+                "a grain outlived the call"
+            );
             let sum = Arc::new(AtomicUsize::new(0));
             let s = Arc::clone(&sum);
             exec.parallel_for_dynamic(500, 9, move |start, end| {

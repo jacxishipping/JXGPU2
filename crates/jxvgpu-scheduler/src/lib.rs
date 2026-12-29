@@ -12,5 +12,3 @@ pub use policy::{SchedulerConfig, SchedulingPolicy};
 pub use task::{CancellationToken, TaskHandle, TaskId, TaskPriority, TaskReceipt, TaskStatus};
 pub use work_queue::PriorityWorkQueue;
 pub use work_stealing::WorkStealingRing;
-
-pub static TEMP_PROF_FJ: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3]; // TEMP-PROF

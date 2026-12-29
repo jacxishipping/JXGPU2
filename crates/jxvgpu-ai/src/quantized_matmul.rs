@@ -1662,9 +1662,8 @@ const GRAINS_PER_WORKER: usize = 8;
 /// 16 rows per block, so packed paths round grain boundaries up to a multiple of 16.
 #[inline]
 fn row_chunk(total_rows: usize, num_workers: usize, vnni_packed: bool) -> usize {
-    let grains = std::env::var("JX_TEMP_GRAINS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(GRAINS_PER_WORKER); // TEMP-PROF
     let base = total_rows
-        .div_ceil(num_workers.max(1) * grains)
+        .div_ceil(num_workers.max(1) * GRAINS_PER_WORKER)
         .max(32);
     if vnni_packed {
         base.next_multiple_of(16)
