@@ -11,7 +11,9 @@ use crate::attention::{KvCache, KvCacheFormat, RopeTable};
 use crate::gguf::{GgufFile, ValidatedModelSpec};
 use crate::model_memory::{ModelMemoryManager, WeightMemoryGuard};
 use crate::packed_cache::PackedCache;
-use crate::quantized_matmul::{dequantize_row_bytes, QuantizedWeightMatrix, WeightFormat};
+use crate::quantized_matmul::{
+    dequantize_row_bytes, packed_layout_supported, QuantizedWeightMatrix, WeightFormat,
+};
 use crate::tokenizer::GgufTokenizer;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -153,7 +155,9 @@ impl TransformerModel {
     ) -> JxResult<Self> {
         let path = path.as_ref();
         let gguf = GgufFile::open(path)?;
-        let mut cache = if dispatcher.supports_vnni_packed() {
+        let mut cache = if dispatcher.supports_vnni_packed()
+            || dispatcher.supports_avx2_packed_q4_0()
+        {
             PackedCache::open(path)
         } else {
             None
@@ -248,7 +252,9 @@ impl TransformerModel {
         }
         memory_mgr.check_budget(estimated_weight_bytes)?;
 
-        let repack_vnni = dispatcher.supports_vnni_packed();
+        // `JXVGPU_DISABLE_PACKED_WEIGHTS=1` keeps every matrix in its mmap'd GGUF layout.
+        let packing_disabled = std::env::var_os("JXVGPU_DISABLE_PACKED_WEIGHTS")
+            .is_some_and(|flag| !flag.is_empty() && flag != "0");
         let load_mat = |name: &str, out_f: usize, in_f: usize| -> JxResult<QuantizedWeightMatrix> {
             let (info, region) = gguf.tensor_region(name)?;
             let fmt = WeightFormat::from_ggml_type(info.ggml_type);
@@ -265,6 +271,7 @@ impl TransformerModel {
                 let (info, region) = gguf.tensor_region(name)?;
                 let fmt = WeightFormat::from_ggml_type(info.ggml_type);
                 let fp32_equiv = out_f * in_f * 4;
+                let repack_vnni = !packing_disabled && packed_layout_supported(fmt, &dispatcher);
                 if repack_vnni {
                     if let Some(cache) = packed_cache.as_deref() {
                         if let Some(mapped) = cache.lookup(name, out_f, in_f, fmt) {

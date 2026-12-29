@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define JXVGPU_ABI_MAJOR 0u
-#define JXVGPU_ABI_MINOR 12u
+#define JXVGPU_ABI_MINOR 13u
 #define JXVGPU_ABI_PATCH 0u
 
 #define JXVGPU_RECOMMENDED_ALIGNMENT_BYTES 64u
@@ -301,6 +301,16 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_q8_0_scalar(
 jxvgpu_status_t jxvgpu_kernel_matvec_q8_0_q8_0_avx2(
     const void* w_q8, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
+
+/* --- AVX2 packed rows-in-lanes Q4_0 kernels (ABI 0.13.0) ---
+ * Read the same 288-byte packed Q4_0 layout as the AVX-512 VNNI kernels below (16-row groups),
+ * so `out_rows` must be a multiple of 16. Require AVX2 + FMA + F16C. */
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_avx2_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 
 /* --- AVX-512 VNNI (vpdpbusd) packed rows-in-lanes kernels (require AVX512VNNI) --- */
 jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_avx512_vnni_packed(

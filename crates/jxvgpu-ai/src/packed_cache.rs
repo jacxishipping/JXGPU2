@@ -548,7 +548,7 @@ mod tests {
     fn transformer_file_load_uses_packed_cache_and_matches_output() {
         let host = detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
-        if !disp.supports_vnni_packed() {
+        if !crate::quantized_matmul::packed_layout_supported(WeightFormat::Q4_0, &disp) {
             return;
         }
         let root = temp_dir("e2e");

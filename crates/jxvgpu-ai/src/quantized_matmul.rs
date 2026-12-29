@@ -1557,6 +1557,13 @@ impl QuantizedWeightMatrix {
     }
 }
 
+/// Whether `dispatcher` has matmul kernels for the packed rows-in-lanes layout of `format`.
+/// AVX-512 VNNI hosts cover every packable format; AVX2-tier hosts cover packed `Q4_0`.
+pub(crate) fn packed_layout_supported(format: WeightFormat, dispatcher: &SimdDispatcher) -> bool {
+    dispatcher.supports_vnni_packed()
+        || (matches!(format, WeightFormat::Q4_0) && dispatcher.supports_avx2_packed_q4_0())
+}
+
 /// Byte size of the VNNI packed layout for `format`, or `None` when the format/dimensions are
 /// not packable. Mirrors the branch sizes in `into_vnni_packed`.
 pub(crate) fn packed_matrix_bytes(
@@ -3409,11 +3416,138 @@ mod tests {
         }
     }
 
+    // TEMP-DIAG-BEGIN
+    #[test]
+    #[ignore]
+    fn temp_diag_packed_vs_plain_real_model() {
+        let path = std::env::var("JX_DIAG_MODEL").expect("JX_DIAG_MODEL");
+        let gguf = crate::gguf::GgufFile::open(std::path::Path::new(&path)).expect("open");
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 4);
+        let executor = ParallelExecutor::new(jxvgpu_scheduler::SchedulerConfig::for_workers(
+            4,
+            jxvgpu_scheduler::SchedulingPolicy::Throughput,
+        ));
+        for (name, out_f, in_f) in [
+            ("blk.0.attn_q.weight", 2048usize, 2048usize),
+            ("blk.0.attn_k.weight", 256, 2048),
+            ("blk.3.ffn_gate.weight", 5632, 2048),
+            ("blk.3.ffn_down.weight", 2048, 5632),
+            ("blk.21.attn_output.weight", 2048, 2048),
+        ] {
+            let (info, region) = gguf.tensor_region(name).expect("tensor");
+            let fmt = WeightFormat::from_ggml_type(info.ggml_type);
+            let plain = QuantizedWeightMatrix::from_gguf_region(out_f, in_f, fmt, region, None)
+                .expect("plain");
+            let packed = plain.clone().into_vnni_packed();
+            assert!(packed.is_vnni_packed());
+            for seq in [1usize, 5] {
+                let x: Vec<f32> = (0..seq * in_f)
+                    .map(|i| (((i * 2654435761usize) >> 7) % 2001) as f32 * 0.002 - 2.0)
+                    .collect();
+                let mut a = vec![0.0f32; seq * out_f];
+                let mut b = vec![0.0f32; seq * out_f];
+                let mut c = vec![0.0f32; seq * out_f];
+                plain.linear_forward(&x, seq, &mut a, &disp, Some(&executor)).expect("plain");
+                packed.linear_forward(&x, seq, &mut b, &disp, Some(&executor)).expect("packed");
+                packed.linear_forward(&x, seq, &mut c, &disp, None).expect("packed serial");
+                let mut worst = 0.0f32;
+                let mut worst_serial = 0.0f32;
+                let mut mag = 0.0f32;
+                for i in 0..a.len() {
+                    worst = worst.max((a[i] - b[i]).abs());
+                    worst_serial = worst_serial.max((b[i] - c[i]).abs());
+                    mag = mag.max(a[i].abs());
+                }
+                eprintln!("DIAG {name} fmt={fmt:?} seq={seq} worst|plain-packed|={worst:e} worst|par-serial|={worst_serial:e} max|plain|={mag:e}");
+            }
+        }
+    }
+    #[test]
+    #[ignore]
+    fn temp_diag_full_model_ab() {
+        use crate::model_memory::ModelMemoryManager;
+        use crate::transformer::{InferenceScratch, TransformerModel};
+        let path = std::env::var("JX_DIAG_MODEL").expect("JX_DIAG_MODEL");
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let mk = |packed: bool| {
+            if packed {
+                std::env::remove_var("JXVGPU_DISABLE_PACKED_WEIGHTS");
+            } else {
+                std::env::set_var("JXVGPU_DISABLE_PACKED_WEIGHTS", "1");
+            }
+            std::env::set_var("JXVGPU_DISABLE_PACKED_CACHE", "1");
+            let disp = SimdDispatcher::new(&host, None, 4);
+            let executor = Arc::new(ParallelExecutor::new(
+                jxvgpu_scheduler::SchedulerConfig::for_workers(
+                    4,
+                    jxvgpu_scheduler::SchedulingPolicy::Throughput,
+                ),
+            ));
+            let mm = Arc::new(ModelMemoryManager::new(jxvgpu_memory::VirtualMemoryEngine::new(
+                "JX-DIAG",
+                jxvgpu_memory::MemoryPolicy::with_budget(8 * 1024 * 1024 * 1024),
+            )));
+            TransformerModel::from_gguf_file(&path, Some(256), mm, disp, executor).expect("model")
+        };
+        let mode = std::env::var("JX_DIAG_MODE").unwrap_or_default();
+        let plain = mk(mode == "packed-packed");
+        let packed = mk(!mode.starts_with("plain-plain"));
+        let vocab = plain.config().vocab_size;
+        let mut toks_a: Vec<u32> = vec![1, 9038, 2501, 263, 931];
+        let mut toks_b = toks_a.clone();
+        let mut kv_a = plain.allocate_kv_cache().expect("kv");
+        let mut kv_b = packed.allocate_kv_cache().expect("kv");
+        let mut sa = InferenceScratch::new();
+        let mut sb = InferenceScratch::new();
+        let mut la = vec![0.0f32; vocab];
+        let mut lb = vec![0.0f32; vocab];
+        plain.forward_tokens_into_logits(&toks_a, 0, &mut kv_a, &mut sa, &mut la).expect("a");
+        if mode == "plain-plain-seq" {
+            // Same weights and kernels family, but tokens fed one at a time on side B.
+            for (i, &t) in toks_b.iter().enumerate() {
+                packed.forward_tokens_into_logits(&[t], i, &mut kv_b, &mut sb, &mut lb).expect("b");
+            }
+        } else {
+            packed.forward_tokens_into_logits(&toks_b, 0, &mut kv_b, &mut sb, &mut lb).expect("b");
+        }
+        let top2 = |l: &[f32]| {
+            let mut best = (0usize, f32::NEG_INFINITY);
+            let mut second = (0usize, f32::NEG_INFINITY);
+            for (i, &v) in l.iter().enumerate() {
+                if v > best.1 {
+                    second = best;
+                    best = (i, v);
+                } else if v > second.1 {
+                    second = (i, v);
+                }
+            }
+            (best, second)
+        };
+        for step in 0..24 {
+            let worst = la.iter().zip(&lb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let (a1, a2) = top2(&la);
+            let (b1, b2) = top2(&lb);
+            eprintln!(
+                "DIAG step={step} worst_logit_diff={worst:e} plain top={}:{:.4} second={}:{:.4} | packed top={}:{:.4} second={}:{:.4}",
+                a1.0, a1.1, a2.0, a2.1, b1.0, b1.1, b2.0, b2.1
+            );
+            // Feed the plain model's choice to both so later steps stay comparable.
+            let next = a1.0 as u32;
+            let pos = toks_a.len();
+            toks_a.push(next);
+            toks_b.push(next);
+            plain.forward_tokens_into_logits(&[next], pos, &mut kv_a, &mut sa, &mut la).expect("a");
+            packed.forward_tokens_into_logits(&[next], pos, &mut kv_b, &mut sb, &mut lb).expect("b");
+        }
+    }
+    // TEMP-DIAG-END
+
     #[test]
     fn vnni_packed_q4_0_matches_plain_layout_and_dequantizes() {
         let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
         let disp = SimdDispatcher::new(&host, None, 2);
-        if !disp.supports_vnni_packed() {
+        if !packed_layout_supported(WeightFormat::Q4_0, &disp) {
             return;
         }
         // 32 output rows (two 16-row groups) x 64 inputs (two 32-weight blocks).

@@ -4665,3 +4665,299 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_0_avx2(
 }
 
 } // extern "C"
+
+/* --- ABI 0.13.0: rows-in-lanes packed Q4_0 x ActQ8_0 kernels (AVX2) ---
+ * Consume the 288-byte packed layout shared with the AVX-512 VNNI kernels: per (16-row group,
+ * 32-weight block) 8x32 B nibble chunks followed by 16 f16 row scales in lane order. Each chunk
+ * holds 4 consecutive weights for all 16 rows, so one unpack yields two ymm vectors whose dword
+ * lanes are rows {0-3,8-11} and {4-7,12-15}. The activation dword is broadcast across the lanes,
+ * `maddubs` pair sums accumulate in int16 for the whole block (|8 x 2 x 15 x 128| < 2^15), and
+ * one `madd` + `cvtdq2ps` + FMA per half-block applies the per-row scales with no horizontal
+ * sums. Batched variants unpack each chunk once for up to four activation vectors and revisit a
+ * row group for the remaining vectors while its weights are still cache-resident. */
+#if JXVGPU_HAS_X86_AVX2_TU
+namespace {
+
+constexpr size_t kPackedRowGroup = 16;
+constexpr size_t kPackedQ4_0BlockBytes = 288;
+constexpr size_t kPackedPrefetchAhead = 4 * kPackedQ4_0BlockBytes;
+// ymm dword lane -> output row inside the 16-row group for the low / high unpack halves.
+constexpr int kPackedLaneRowLo[8] = {0, 1, 2, 3, 8, 9, 10, 11};
+constexpr int kPackedLaneRowHi[8] = {4, 5, 6, 7, 12, 13, 14, 15};
+
+inline __m256i packed_act_dword(const jxvgpu_act_q8_0_block_t* a, int c) noexcept {
+    int32_t v;
+    std::memcpy(&v, a->qs + c * 4, sizeof(v));
+    return _mm256_set1_epi32(v);
+}
+
+inline __m256i packed_q4_bias(const jxvgpu_act_q8_0_block_t* a) noexcept {
+    return _mm256_set1_epi32(
+        8 * (static_cast<int32_t>(a->sum_q_lo) + static_cast<int32_t>(a->sum_q_hi)));
+}
+
+inline void packed_store_rows(float* out, __m256 lo, __m256 hi) noexcept {
+    alignas(32) float l0[8];
+    alignas(32) float l1[8];
+    _mm256_store_ps(l0, lo);
+    _mm256_store_ps(l1, hi);
+    for (int l = 0; l < 8; ++l) {
+        out[kPackedLaneRowLo[l]] = l0[l];
+        out[kPackedLaneRowHi[l]] = l1[l];
+    }
+}
+
+inline void packed_prefetch_block(const uint8_t* p) noexcept {
+    for (size_t off = 0; off < kPackedQ4_0BlockBytes; off += 64) {
+        _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T0);
+    }
+}
+
+#define JXVGPU_PACKED_Q4_UNPACK(blk, c)                                                         \
+    const __m256i pk_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((blk) + (c) * 32)); \
+    const __m256i pk_lo = _mm256_and_si256(pk_raw, m0f);                                        \
+    const __m256i pk_hi = _mm256_and_si256(_mm256_srli_epi16(pk_raw, 4), m0f);                  \
+    const __m256i u0 = _mm256_unpacklo_epi8(pk_lo, pk_hi);                                      \
+    const __m256i u1 = _mm256_unpackhi_epi8(pk_lo, pk_hi);
+
+#define JXVGPU_PACKED_Q4_SCALE(blk)                                                             \
+    const __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>((blk) + 256))); \
+    const __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>((blk) + 272)));
+
+#define JXVGPU_PACKED_Q4_FOLD(acc_lo, acc_hi, s_lo, s_hi, a)                                    \
+    {                                                                                           \
+        const __m256i pk_bias = packed_q4_bias(a);                                              \
+        const __m256 pk_dx = _mm256_set1_ps((a)->d);                                            \
+        acc_lo = _mm256_fmadd_ps(                                                               \
+            _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_madd_epi16(s_lo, ones16), pk_bias)),     \
+            _mm256_mul_ps(pk_dx, w0), acc_lo);                                                  \
+        acc_hi = _mm256_fmadd_ps(                                                               \
+            _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_madd_epi16(s_hi, ones16), pk_bias)),     \
+            _mm256_mul_ps(pk_dx, w1), acc_hi);                                                  \
+    }
+
+// One activation vector against one 16-row group.
+inline void packed_q4_0_rowgroup_x1(
+    const uint8_t* grp,
+    const jxvgpu_act_q8_0_block_t* q0,
+    float* o0,
+    size_t blocks_per_row,
+    bool prefetch
+) noexcept {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    const uint8_t* blk = grp;
+    for (size_t b = 0; b < blocks_per_row; ++b, blk += kPackedQ4_0BlockBytes) {
+        if (prefetch) packed_prefetch_block(blk + kPackedPrefetchAhead);
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        for (int c = 0; c < 8; ++c) {
+            JXVGPU_PACKED_Q4_UNPACK(blk, c)
+            const __m256i x0 = packed_act_dword(q0 + b, c);
+            s0 = _mm256_add_epi16(s0, _mm256_maddubs_epi16(u0, x0));
+            s1 = _mm256_add_epi16(s1, _mm256_maddubs_epi16(u1, x0));
+        }
+        JXVGPU_PACKED_Q4_SCALE(blk)
+        JXVGPU_PACKED_Q4_FOLD(a0, a1, s0, s1, q0 + b)
+    }
+    packed_store_rows(o0, a0, a1);
+}
+
+// Two activation vectors against one 16-row group.
+inline void packed_q4_0_rowgroup_x2(
+    const uint8_t* grp,
+    const jxvgpu_act_q8_0_block_t* q0,
+    const jxvgpu_act_q8_0_block_t* q1,
+    float* o0,
+    float* o1,
+    size_t blocks_per_row,
+    bool prefetch
+) noexcept {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 a00 = _mm256_setzero_ps();
+    __m256 a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps();
+    __m256 a11 = _mm256_setzero_ps();
+    const uint8_t* blk = grp;
+    for (size_t b = 0; b < blocks_per_row; ++b, blk += kPackedQ4_0BlockBytes) {
+        if (prefetch) packed_prefetch_block(blk + kPackedPrefetchAhead);
+        __m256i s00 = _mm256_setzero_si256();
+        __m256i s01 = _mm256_setzero_si256();
+        __m256i s10 = _mm256_setzero_si256();
+        __m256i s11 = _mm256_setzero_si256();
+        for (int c = 0; c < 8; ++c) {
+            JXVGPU_PACKED_Q4_UNPACK(blk, c)
+            const __m256i x0 = packed_act_dword(q0 + b, c);
+            s00 = _mm256_add_epi16(s00, _mm256_maddubs_epi16(u0, x0));
+            s01 = _mm256_add_epi16(s01, _mm256_maddubs_epi16(u1, x0));
+            const __m256i x1 = packed_act_dword(q1 + b, c);
+            s10 = _mm256_add_epi16(s10, _mm256_maddubs_epi16(u0, x1));
+            s11 = _mm256_add_epi16(s11, _mm256_maddubs_epi16(u1, x1));
+        }
+        JXVGPU_PACKED_Q4_SCALE(blk)
+        JXVGPU_PACKED_Q4_FOLD(a00, a01, s00, s01, q0 + b)
+        JXVGPU_PACKED_Q4_FOLD(a10, a11, s10, s11, q1 + b)
+    }
+    packed_store_rows(o0, a00, a01);
+    packed_store_rows(o1, a10, a11);
+}
+
+// Four activation vectors against one 16-row group: eight int16 accumulators stay in registers.
+inline void packed_q4_0_rowgroup_x4(
+    const uint8_t* grp,
+    const jxvgpu_act_q8_0_block_t* q0,
+    const jxvgpu_act_q8_0_block_t* q1,
+    const jxvgpu_act_q8_0_block_t* q2,
+    const jxvgpu_act_q8_0_block_t* q3,
+    float* o0,
+    float* o1,
+    float* o2,
+    float* o3,
+    size_t blocks_per_row,
+    bool prefetch
+) noexcept {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 a00 = _mm256_setzero_ps();
+    __m256 a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps();
+    __m256 a11 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps();
+    __m256 a21 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps();
+    __m256 a31 = _mm256_setzero_ps();
+    const uint8_t* blk = grp;
+    for (size_t b = 0; b < blocks_per_row; ++b, blk += kPackedQ4_0BlockBytes) {
+        if (prefetch) packed_prefetch_block(blk + kPackedPrefetchAhead);
+        __m256i s00 = _mm256_setzero_si256();
+        __m256i s01 = _mm256_setzero_si256();
+        __m256i s10 = _mm256_setzero_si256();
+        __m256i s11 = _mm256_setzero_si256();
+        __m256i s20 = _mm256_setzero_si256();
+        __m256i s21 = _mm256_setzero_si256();
+        __m256i s30 = _mm256_setzero_si256();
+        __m256i s31 = _mm256_setzero_si256();
+        for (int c = 0; c < 8; ++c) {
+            JXVGPU_PACKED_Q4_UNPACK(blk, c)
+            const __m256i x0 = packed_act_dword(q0 + b, c);
+            s00 = _mm256_add_epi16(s00, _mm256_maddubs_epi16(u0, x0));
+            s01 = _mm256_add_epi16(s01, _mm256_maddubs_epi16(u1, x0));
+            const __m256i x1 = packed_act_dword(q1 + b, c);
+            s10 = _mm256_add_epi16(s10, _mm256_maddubs_epi16(u0, x1));
+            s11 = _mm256_add_epi16(s11, _mm256_maddubs_epi16(u1, x1));
+            const __m256i x2 = packed_act_dword(q2 + b, c);
+            s20 = _mm256_add_epi16(s20, _mm256_maddubs_epi16(u0, x2));
+            s21 = _mm256_add_epi16(s21, _mm256_maddubs_epi16(u1, x2));
+            const __m256i x3 = packed_act_dword(q3 + b, c);
+            s30 = _mm256_add_epi16(s30, _mm256_maddubs_epi16(u0, x3));
+            s31 = _mm256_add_epi16(s31, _mm256_maddubs_epi16(u1, x3));
+        }
+        JXVGPU_PACKED_Q4_SCALE(blk)
+        JXVGPU_PACKED_Q4_FOLD(a00, a01, s00, s01, q0 + b)
+        JXVGPU_PACKED_Q4_FOLD(a10, a11, s10, s11, q1 + b)
+        JXVGPU_PACKED_Q4_FOLD(a20, a21, s20, s21, q2 + b)
+        JXVGPU_PACKED_Q4_FOLD(a30, a31, s30, s31, q3 + b)
+    }
+    packed_store_rows(o0, a00, a01);
+    packed_store_rows(o1, a10, a11);
+    packed_store_rows(o2, a20, a21);
+    packed_store_rows(o3, a30, a31);
+}
+
+#undef JXVGPU_PACKED_Q4_UNPACK
+#undef JXVGPU_PACKED_Q4_SCALE
+#undef JXVGPU_PACKED_Q4_FOLD
+
+} // namespace
+#endif
+
+extern "C" {
+
+jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_avx2_packed(
+    const void* w_packed,
+    const jxvgpu_act_q8_0_block_t* qx,
+    float* out,
+    size_t out_rows,
+    size_t blocks_per_row
+) {
+#if JXVGPU_HAS_X86_AVX2_TU
+    if (out_rows % kPackedRowGroup != 0) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, 18)) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_packed == nullptr || (blocks_per_row > 0 && qx == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    const auto* base = static_cast<const uint8_t*>(w_packed);
+    const size_t group_bytes = blocks_per_row * kPackedQ4_0BlockBytes;
+    for (size_t rg = 0; rg < out_rows / kPackedRowGroup; ++rg) {
+        packed_q4_0_rowgroup_x1(
+            base + rg * group_bytes, qx, out + rg * kPackedRowGroup, blocks_per_row, true);
+    }
+    return JXVGPU_STATUS_OK;
+#else
+    (void)w_packed; (void)qx; (void)out; (void)out_rows; (void)blocks_per_row;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_avx2_packed(
+    const void* w_packed,
+    const jxvgpu_act_q8_0_block_t* qx,
+    float* out,
+    size_t seq_len,
+    size_t out_rows,
+    size_t blocks_per_row,
+    size_t out_stride
+) {
+#if JXVGPU_HAS_X86_AVX2_TU
+    if (out_rows % kPackedRowGroup != 0 || out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, 18) ||
+        jxvgpu_abi::mul3_overflows(seq_len, blocks_per_row, sizeof(jxvgpu_act_q8_0_block_t)) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_packed == nullptr || (blocks_per_row > 0 && qx == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    const auto* base = static_cast<const uint8_t*>(w_packed);
+    const size_t group_bytes = blocks_per_row * kPackedQ4_0BlockBytes;
+    for (size_t rg = 0; rg < out_rows / kPackedRowGroup; ++rg) {
+        const uint8_t* grp = base + rg * group_bytes;
+        float* o = out + rg * kPackedRowGroup;
+        size_t s = 0;
+        // Only the first pass streams the row group from DRAM; later passes hit the cache.
+        for (; s + 4 <= seq_len; s += 4) {
+            packed_q4_0_rowgroup_x4(
+                grp,
+                qx + s * blocks_per_row, qx + (s + 1) * blocks_per_row,
+                qx + (s + 2) * blocks_per_row, qx + (s + 3) * blocks_per_row,
+                o + s * out_stride, o + (s + 1) * out_stride,
+                o + (s + 2) * out_stride, o + (s + 3) * out_stride,
+                blocks_per_row, s == 0);
+        }
+        if (s + 2 <= seq_len) {
+            packed_q4_0_rowgroup_x2(
+                grp, qx + s * blocks_per_row, qx + (s + 1) * blocks_per_row,
+                o + s * out_stride, o + (s + 1) * out_stride, blocks_per_row, s == 0);
+            s += 2;
+        }
+        if (s < seq_len) {
+            packed_q4_0_rowgroup_x1(
+                grp, qx + s * blocks_per_row, o + s * out_stride, blocks_per_row, s == 0);
+        }
+    }
+    return JXVGPU_STATUS_OK;
+#else
+    (void)w_packed; (void)qx; (void)out; (void)seq_len; (void)out_rows;
+    (void)blocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+} // extern "C"
