@@ -14,16 +14,19 @@ use crate::task::{QueuedTask, TaskReceipt, TaskStatus};
 use crate::work_queue::PriorityWorkQueue;
 use crate::work_stealing::WorkStealingRing;
 
-/// Static-partition, zero-allocation fork-join job descriptor.
-///
-/// SAFETY invariant: `fn_ptr` is only dereferenced by workers after observing a new `generation`
-/// (`Acquire`) and before decrementing `remaining` (`AcqRel`). The caller holds `dispatch_lock`
-/// and waits inside an RAII `Drop` guard until `remaining == 0` before releasing `fn_ptr`.
+/// Number of low bits of [`ForkJoinSlot::job`] that count unclaimed chunks.
+const CLAIM_BITS: u32 = 24;
+const CLAIM_MASK: u64 = (1 << CLAIM_BITS) - 1;
+/// Largest chunk count one fork-join job can hold.
+pub(crate) const MAX_FORK_JOIN_CHUNKS: usize = CLAIM_MASK as usize;
+
+/// Zero-allocation fork-join job descriptor: `num_chunks` ranges of `step` items over
+/// `[0, total_items)`, executed through `trampoline(fn_ptr, start, end)`.
 #[derive(Clone, Copy)]
 pub(crate) struct ForkJoinPayload {
     pub total_items: usize,
     pub step: usize,
-    pub worker_chunks: usize,
+    pub num_chunks: usize,
     pub fn_ptr: *const (),
     pub trampoline: fn(*const (), usize, usize) -> JxResult<()>,
 }
@@ -36,17 +39,29 @@ impl Default for ForkJoinPayload {
         Self {
             total_items: 0,
             step: 1,
-            worker_chunks: 0,
+            num_chunks: 0,
             fn_ptr: std::ptr::null(),
             trampoline: noop,
         }
     }
 }
 
+/// Dynamic-claim fork-join slot shared by the dispatching thread and the workers.
+///
+/// The dispatcher (holding `dispatch_lock`) writes `payload`, sets `pending` to the chunk count
+/// and publishes `job = (generation << CLAIM_BITS) | num_chunks`. Every participant, including
+/// the dispatcher, claims one chunk at a time by CAS-decrementing the low bits of `job`, so a
+/// preempted or slower thread only delays the chunk it currently holds.
+///
+/// SAFETY invariant: `payload` (and the closure behind `fn_ptr`) is only read after a successful
+/// claim. A claimed chunk keeps `pending` non-zero until `finish_chunk`, and the dispatcher
+/// neither rewrites `payload` nor releases the closure before it has observed `pending == 0`.
+/// The generation in the high bits of `job` makes a claim attempt against a finished job fail.
 pub(crate) struct ForkJoinSlot {
     pub dispatch_lock: Mutex<()>,
-    pub generation: AtomicU64,
-    pub remaining: AtomicUsize,
+    pub job: AtomicU64,
+    /// Chunks of the current job that have not finished yet (claimed or unclaimed).
+    pub pending: AtomicUsize,
     /// Number of fork-join-participating workers (`0..num_workers-1`) currently parked in wait_for_work_if.
     /// Excluded for worker `num_workers - 1` so it stays parked without triggering `wake_sleepers()` syscalls.
     pub fj_sleepers: AtomicUsize,
@@ -56,8 +71,8 @@ pub(crate) struct ForkJoinSlot {
     pub done_cvar: Condvar,
 }
 
-// SAFETY: Synchronized via `dispatch_lock` (single writer) and `generation`/`remaining`
-// `SeqCst`/`AcqRel` release-acquire barriers.
+// SAFETY: `payload` has a single writer (the `dispatch_lock` holder, while `pending == 0`) and
+// is read only by threads holding a claimed chunk; see the invariant on `ForkJoinSlot`.
 unsafe impl Send for ForkJoinSlot {}
 unsafe impl Sync for ForkJoinSlot {}
 
@@ -65,8 +80,8 @@ impl ForkJoinSlot {
     pub fn new() -> Self {
         Self {
             dispatch_lock: Mutex::new(()),
-            generation: AtomicU64::new(0),
-            remaining: AtomicUsize::new(0),
+            job: AtomicU64::new(0),
+            pending: AtomicUsize::new(0),
             fj_sleepers: AtomicUsize::new(0),
             payload: UnsafeCell::new(ForkJoinPayload::default()),
             first_err: Mutex::new(None),
@@ -75,50 +90,111 @@ impl ForkJoinSlot {
         }
     }
 
+    /// Publishes a new job. The caller holds `dispatch_lock` and has observed `pending == 0`.
+    pub fn publish(&self, payload: ForkJoinPayload) {
+        debug_assert!(payload.num_chunks <= MAX_FORK_JOIN_CHUNKS);
+        // SAFETY: no chunk of the previous job is claimed or running (`pending == 0`), so no
+        // other thread reads `payload` until the `job` store below.
+        unsafe {
+            *self.payload.get() = payload;
+        }
+        self.pending.store(payload.num_chunks, Ordering::Release);
+        let generation = (self.job.load(Ordering::Relaxed) >> CLAIM_BITS).wrapping_add(1);
+        self.job.store(
+            (generation << CLAIM_BITS) | payload.num_chunks as u64,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// True while the current job still has chunks nobody has claimed.
     #[inline]
-    pub fn try_run_worker(&self, worker_index: usize, local_gen: &mut u64) -> bool {
-        let cur_gen = self.generation.load(Ordering::Acquire);
-        if cur_gen == *local_gen {
-            return false;
-        }
-        *local_gen = cur_gen;
-        // SAFETY: `cur_gen` was published with `SeqCst` after writing `self.payload`, and the
-        // caller will not overwrite `self.payload` until `remaining == 0`.
-        let p = unsafe { *self.payload.get() };
-        if worker_index >= p.worker_chunks {
-            // Non-participating worker: do not reset idle_spins so it stays parked instead of
-            // competing for physical cores with the calling thread + participating workers.
-            return false;
-        }
-        let chunk_idx = worker_index + 1;
-        let start = chunk_idx * p.step;
-        let end = (start + p.step).min(p.total_items);
-        let outcome = catch_unwind(AssertUnwindSafe(|| (p.trampoline)(p.fn_ptr, start, end)));
-        match outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if let Ok(mut slot) = self.first_err.lock() {
-                    if slot.is_none() {
-                        *slot = Some(e);
-                    }
-                }
+    pub fn has_unclaimed(&self) -> bool {
+        self.job.load(Ordering::SeqCst) & CLAIM_MASK != 0
+    }
+
+    /// Claims one chunk of the current job and returns its item range.
+    #[inline]
+    pub fn try_claim(&self) -> Option<(ForkJoinPayload, usize, usize)> {
+        let mut cur = self.job.load(Ordering::Acquire);
+        loop {
+            let unclaimed = (cur & CLAIM_MASK) as usize;
+            if unclaimed == 0 {
+                return None;
             }
-            Err(_) => {
-                if let Ok(mut slot) = self.first_err.lock() {
-                    if slot.is_none() {
-                        *slot = Some(JxError::Device(
-                            "parallel_for worker panicked during execution".into(),
-                        ));
-                    }
+            match self
+                .job
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    // SAFETY: the claim succeeded, so `payload` belongs to the job this chunk
+                    // was claimed from and stays untouched until `finish_chunk`.
+                    let p = unsafe { *self.payload.get() };
+                    let start = (p.num_chunks - unclaimed) * p.step;
+                    let end = (start + p.step).min(p.total_items);
+                    return Some((p, start, end));
                 }
+                Err(actual) => cur = actual,
             }
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Wake caller if it parked on `done_cvar` after spinning.
+    }
+
+    /// Marks one claimed chunk as finished and wakes the dispatcher after the last one.
+    #[inline]
+    pub fn finish_chunk(&self) {
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Wake the dispatcher if it parked on `done_cvar` after spinning.
             let _g = self.done_mu.lock();
             self.done_cvar.notify_one();
         }
-        true
+    }
+
+    /// Withdraws every chunk nobody has claimed yet (used when the dispatcher unwinds).
+    pub fn cancel_unclaimed(&self) {
+        let mut cur = self.job.load(Ordering::Acquire);
+        loop {
+            let unclaimed = cur & CLAIM_MASK;
+            if unclaimed == 0 {
+                return;
+            }
+            match self.job.compare_exchange_weak(
+                cur,
+                cur - unclaimed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.pending.fetch_sub(unclaimed as usize, Ordering::AcqRel);
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn record_error(&self, err: JxError) {
+        if let Ok(mut slot) = self.first_err.lock() {
+            if slot.is_none() {
+                *slot = Some(err);
+            }
+        }
+    }
+
+    /// Worker side: runs claimed chunks until none are left. Returns whether any chunk ran.
+    #[inline]
+    pub fn run_worker_chunks(&self) -> bool {
+        let mut ran = false;
+        while let Some((p, start, end)) = self.try_claim() {
+            ran = true;
+            match catch_unwind(AssertUnwindSafe(|| (p.trampoline)(p.fn_ptr, start, end))) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.record_error(e),
+                Err(_) => self.record_error(JxError::Device(
+                    "parallel_for worker panicked during execution".into(),
+                )),
+            }
+            self.finish_chunk();
+        }
+        ran
     }
 }
 
@@ -154,16 +230,9 @@ pub(crate) fn spawn_worker_thread(
                 0
             };
             let mut idle_spins = 0u32;
-            // Must start at 0 (not load current generation) so a slow-starting OS worker thread
-            // never misses a `parallel_for` dispatched immediately after `ParallelExecutor::new()`.
-            let mut local_fj_gen = 0u64;
 
             while !ctx.shutdown.load(Ordering::Acquire) {
-                if participates_in_fj
-                    && ctx
-                        .fork_join
-                        .try_run_worker(worker_index, &mut local_fj_gen)
-                {
+                if participates_in_fj && ctx.fork_join.run_worker_chunks() {
                     idle_spins = 0;
                     continue;
                 }
@@ -188,9 +257,7 @@ pub(crate) fn spawn_worker_thread(
                         || {
                             !ctx.shutdown.load(Ordering::Acquire)
                                 && ctx.queued_tasks.load(Ordering::SeqCst) == 0
-                                && (!participates_in_fj
-                                    || ctx.fork_join.generation.load(Ordering::SeqCst)
-                                        == local_fj_gen)
+                                && (!participates_in_fj || !ctx.fork_join.has_unclaimed())
                         },
                         Duration::from_millis(2),
                     );
@@ -203,8 +270,7 @@ pub(crate) fn spawn_worker_thread(
 
             // Drain any in-flight fork-join generation and queued tasks on shutdown so callers never hang.
             if participates_in_fj {
-                ctx.fork_join
-                    .try_run_worker(worker_index, &mut local_fj_gen);
+                ctx.fork_join.run_worker_chunks();
             }
             while let Some(task) = ctx
                 .priority_queue
