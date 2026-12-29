@@ -1001,6 +1001,12 @@ impl JxVgpuRuntime {
             TransformerModel::from_gguf_file(model_path, max_ctx, mem_mgr, disp, exec)?
                 .with_kv_cache_format(kv_cache_format),
         );
+        // Warmup forward pass (as llama.cpp does before timing): touches every mmap'd weight
+        // page and wakes the worker pool, so prompt-prefill timing measures steady state.
+        // Counted in load time. Set JXVGPU_NO_WARMUP=1 to skip.
+        if std::env::var_os("JXVGPU_NO_WARMUP").is_none() {
+            model.warmup()?;
+        }
         let load_time_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
         let spec = model

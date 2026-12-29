@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -1127,6 +1128,143 @@ inline bool neon_cpu_has_dotprod() noexcept {
 #endif
 }
 
+
+/* ---- i8mm (SMMLA) path for GEMM tiles of 4 weight rows x 4 tokens ----
+ * SMMLA multiplies a 2x8 int8 block by an 8x2 int8 block into a 2x2 int32 tile, i.e. lanes
+ * {r0s0, r0s1, r1s0, r1s1}. Per 32-weight block, the integer tile is scaled with a single
+ * vector FMA by {dw0*dx0, dw0*dx1, dw1*dx0, dw1*dx1}, so float work drops 4x relative to the
+ * SDOT tile and integer throughput doubles. Selected at runtime via HWCAP2_I8MM. */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__linux__)
+#define JXVGPU_NEON_I8MM_FN __attribute__((target("arch=armv8.2-a+dotprod+i8mm")))
+#define JXVGPU_NEON_HAS_I8MM_VARIANT 1
+#else
+#define JXVGPU_NEON_I8MM_FN
+#define JXVGPU_NEON_HAS_I8MM_VARIANT 0
+#endif
+
+inline bool neon_cpu_has_i8mm() noexcept {
+#if defined(__linux__) && defined(__aarch64__) && defined(HWCAP2_I8MM)
+    static const bool has = (getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0;
+    return has;
+#elif defined(__linux__) && defined(__aarch64__)
+    static const bool has = (getauxval(AT_HWCAP2) & (1UL << 13)) != 0;
+    return has;
+#else
+    return false;
+#endif
+}
+
+#if JXVGPU_NEON_HAS_I8MM_VARIANT
+/* Interleaves two 16-lane int8 vectors 8 bytes at a time: {a[0:8], b[0:8]} and {a[8:16], b[8:16]}. */
+inline void zip8(int8x16_t a, int8x16_t b, int8x16_t& lo, int8x16_t& hi) noexcept {
+    lo = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(a), vreinterpretq_s64_s8(b)));
+    hi = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a), vreinterpretq_s64_s8(b)));
+}
+
+/* One 32-weight activation block of 4 tokens, pre-interleaved for SMMLA (packed once per GEMM). */
+struct PackedAct4 {
+    int8x16_t x[2][4];   /* [token pair][k chunk of 8] */
+    float32x4_t dx[2];   /* {dx(2sp), dx(2sp+1), dx(2sp), dx(2sp+1)} */
+    float32x4_t sx[2];   /* same layout, dx * sum(q) (for formats with a min) */
+};
+
+JXVGPU_NEON_I8MM_FN inline void pack_act4(const jxvgpu_act_q8_0_block_t* const* xs, size_t blocks,
+                                          PackedAct4* dst) noexcept {
+    for (size_t b = 0; b < blocks; ++b) {
+        for (size_t sp = 0; sp < 2; ++sp) {
+            const jxvgpu_act_q8_0_block_t& a0 = xs[2 * sp][b];
+            const jxvgpu_act_q8_0_block_t& a1 = xs[2 * sp + 1][b];
+            zip8(vld1q_s8(a0.qs), vld1q_s8(a1.qs), dst[b].x[sp][0], dst[b].x[sp][1]);
+            zip8(vld1q_s8(a0.qs + 16), vld1q_s8(a1.qs + 16), dst[b].x[sp][2], dst[b].x[sp][3]);
+            const float d2[4] = {a0.d, a1.d, a0.d, a1.d};
+            dst[b].dx[sp] = vld1q_f32(d2);
+            const float s0 = a0.d * static_cast<float>(static_cast<int32_t>(a0.sum_q_lo) + static_cast<int32_t>(a0.sum_q_hi));
+            const float s1 = a1.d * static_cast<float>(static_cast<int32_t>(a1.sum_q_lo) + static_cast<int32_t>(a1.sum_q_hi));
+            const float sv[4] = {s0, s1, s0, s1};
+            dst[b].sx[sp] = vld1q_f32(sv);
+        }
+    }
+}
+
+template <typename T>
+JXVGPU_NEON_I8MM_FN inline void legacy_tile_i8mm_4x4(const typename T::Blk* const* rows, const PackedAct4* xa,
+                                                     size_t blocks, float* const* outs) noexcept {
+    /* acc[rp][sp]: lanes {r(2rp) s(2sp), r(2rp) s(2sp+1), r(2rp+1) s(2sp), r(2rp+1) s(2sp+1)} */
+    float32x4_t acc[2][2];
+    for (size_t i = 0; i < 2; ++i)
+        for (size_t k = 0; k < 2; ++k) acc[i][k] = vdupq_n_f32(0.0f);
+    for (size_t b = 0; b < blocks; ++b) {
+        const PackedAct4& a = xa[b];
+        uint16_t hd[4], hm[4] = {0, 0, 0, 0};
+        for (size_t r = 0; r < 4; ++r) { hd[r] = T::d(rows[r][b]); if (T::kHasMin) hm[r] = T::m(rows[r][b]); }
+        const float32x4_t dw = f16x4_to_f32(hd);
+        const float32x4_t mw = T::kHasMin ? f16x4_to_f32(hm) : vdupq_n_f32(0.0f);
+        for (size_t rp = 0; rp < 2; ++rp) {
+            int8x16_t q00, q01, q10, q11;
+            T::decode(rows[2 * rp][b], q00, q01);
+            T::decode(rows[2 * rp + 1][b], q10, q11);
+            int8x16_t wp[4];
+            zip8(q00, q10, wp[0], wp[1]);
+            zip8(q01, q11, wp[2], wp[3]);
+            /* {dw(2rp), dw(2rp), dw(2rp+1), dw(2rp+1)} */
+            const float32x4_t dwr = rp == 0 ? vzip1q_f32(dw, dw) : vzip2q_f32(dw, dw);
+            const float32x4_t mwr = rp == 0 ? vzip1q_f32(mw, mw) : vzip2q_f32(mw, mw);
+            for (size_t sp = 0; sp < 2; ++sp) {
+                int32x4_t i = vmmlaq_s32(vdupq_n_s32(0), wp[0], a.x[sp][0]);
+                i = vmmlaq_s32(i, wp[1], a.x[sp][1]);
+                i = vmmlaq_s32(i, wp[2], a.x[sp][2]);
+                i = vmmlaq_s32(i, wp[3], a.x[sp][3]);
+                acc[rp][sp] = vfmaq_f32(acc[rp][sp], vcvtq_f32_s32(i), vmulq_f32(dwr, a.dx[sp]));
+                if (T::kHasMin) acc[rp][sp] = vfmaq_f32(acc[rp][sp], mwr, a.sx[sp]);
+            }
+        }
+    }
+    for (size_t rp = 0; rp < 2; ++rp)
+        for (size_t sp = 0; sp < 2; ++sp) {
+            float v[4];
+            vst1q_f32(v, acc[rp][sp]);
+            outs[2 * sp][2 * rp] = v[0];
+            outs[2 * sp + 1][2 * rp] = v[1];
+            outs[2 * sp][2 * rp + 1] = v[2];
+            outs[2 * sp + 1][2 * rp + 1] = v[3];
+        }
+}
+
+/* GEMM driver: full 4x4 tiles go through SMMLA, every tail through the SDOT tiles. */
+template <typename T>
+JXVGPU_NEON_I8MM_FN inline void legacy_gemm_i8mm(const typename T::Blk* base, const jxvgpu_act_q8_0_block_t* qx,
+                                                 float* out, size_t seq_len, size_t out_rows, size_t bpr,
+                                                 size_t out_stride, PackedAct4* packed) noexcept {
+    const size_t full_s = seq_len / 4 * 4, full_r = out_rows / 4 * 4;
+    for (size_t s0 = 0; s0 < full_s; s0 += 4) {
+        const jxvgpu_act_q8_0_block_t* xs[4];
+        for (size_t s = 0; s < 4; ++s) xs[s] = qx + (s0 + s) * bpr;
+        pack_act4(xs, bpr, packed);
+        for (size_t r0 = 0; r0 < full_r; r0 += 4) {
+            const typename T::Blk* rows[4];
+            for (size_t r = 0; r < 4; ++r) rows[r] = base + (r0 + r) * bpr;
+            float* outs[4];
+            for (size_t s = 0; s < 4; ++s) outs[s] = out + (s0 + s) * out_stride + r0;
+            legacy_tile_i8mm_4x4<T>(rows, packed, bpr, outs);
+        }
+        if (full_r < out_rows) {
+            /* Row tail: SDOT on the remaining rows for these 4 tokens. */
+            for (size_t r = full_r; r < out_rows; ++r)
+                for (size_t s = 0; s < 4; ++s) {
+                    const typename T::Blk* one_row[1] = {base + r * bpr};
+                    const jxvgpu_act_q8_0_block_t* one_x[1] = {xs[s]};
+                    float* one_out[1] = {out + (s0 + s) * out_stride + r};
+                    legacy_tile_sdot<T, 1, 1>(one_row, one_x, bpr, one_out);
+                }
+        }
+    }
+    if (full_s < seq_len) {
+        legacy_gemm_sdot<T>(base, qx + full_s * bpr, out + full_s * out_stride, seq_len - full_s, out_rows,
+                            bpr, out_stride);
+    }
+}
+#endif
+
 /* Validates arguments, then runs the register-blocked GEMM (seq_len == 1 is the GEMV). */
 template <typename T>
 jxvgpu_status_t legacy_gemm_neon(const void* w, const jxvgpu_act_q8_0_block_t* qx, float* out,
@@ -1140,6 +1278,16 @@ jxvgpu_status_t legacy_gemm_neon(const void* w, const jxvgpu_act_q8_0_block_t* q
     if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
     if (w == nullptr || (bpr > 0 && qx == nullptr) || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
     const auto* base = static_cast<const typename T::Blk*>(w);
+#if JXVGPU_NEON_HAS_I8MM_VARIANT
+    if (seq_len >= 4 && out_rows >= 4 && neon_cpu_has_i8mm() && neon_cpu_has_dotprod()) {
+        PackedAct4* packed = static_cast<PackedAct4*>(std::aligned_alloc(16, ((bpr * sizeof(PackedAct4) + 15) / 16) * 16));
+        if (packed != nullptr) {
+            legacy_gemm_i8mm<T>(base, qx, out, seq_len, out_rows, bpr, out_stride, packed);
+            std::free(packed);
+            return JXVGPU_STATUS_OK;
+        }
+    }
+#endif
 #if JXVGPU_NEON_HAS_DOTPROD_VARIANT
     if (neon_cpu_has_dotprod()) {
         legacy_gemm_sdot<T>(base, qx, out, seq_len, out_rows, bpr, out_stride);
@@ -2232,6 +2380,145 @@ JXVGPU_DEFINE_Q8K_TILE(tile_sdot, JXVGPU_NEON_DOTPROD_FN, dot16_sdot)
 JXVGPU_DEFINE_Q8K_DRIVER(gemm_sdot, JXVGPU_NEON_DOTPROD_FN, tile_sdot)
 #endif
 
+#if JXVGPU_NEON_HAS_I8MM_VARIANT
+/* ---- i8mm (SMMLA) 4-row x 4-token tiles for K-quant x ActQ8_K GEMM ----
+ * Integer 2x2 tiles {r0s0, r0s1, r1s0, r1s1} are scaled by the integer sub-block scales
+ * {sc_r0, sc_r0, sc_r1, sc_r1} and summed across the super-block in int32, then scaled to
+ * float once per super-block. */
+struct PackedActK4 {
+    int8x16_t x[2][32];  /* [token pair][k chunk of 8] over the 256-weight super-block */
+    float dy[4];
+};
+
+JXVGPU_NEON_I8MM_FN inline void pack_actk4(const jxvgpu_act_q8_k_block_t* const* xs, size_t nsb,
+                                           PackedActK4* dst) noexcept {
+    for (size_t b = 0; b < nsb; ++b) {
+        for (size_t sp = 0; sp < 2; ++sp) {
+            const jxvgpu_act_q8_k_block_t& a0 = xs[2 * sp][b];
+            const jxvgpu_act_q8_k_block_t& a1 = xs[2 * sp + 1][b];
+            for (size_t c = 0; c < 16; ++c) {
+                const int64x2_t u = vreinterpretq_s64_s8(vld1q_s8(a0.qs + 16 * c));
+                const int64x2_t v = vreinterpretq_s64_s8(vld1q_s8(a1.qs + 16 * c));
+                dst[b].x[sp][2 * c] = vreinterpretq_s8_s64(vzip1q_s64(u, v));
+                dst[b].x[sp][2 * c + 1] = vreinterpretq_s8_s64(vzip2q_s64(u, v));
+            }
+        }
+        for (size_t s = 0; s < 4; ++s) dst[b].dy[s] = xs[s][b].d;
+    }
+}
+
+#define JXVGPU_Q8K_I8MM_STEP(J)                                                                    \
+    {                                                                                              \
+        int8x16_t q00, q01, q10, q11;                                                              \
+        T::decode(r0b, (J), q00, q01);                                                             \
+        T::decode(r1b, (J), q10, q11);                                                             \
+        const int64x2_t a0 = vreinterpretq_s64_s8(q00), a1 = vreinterpretq_s64_s8(q01);            \
+        const int64x2_t c0 = vreinterpretq_s64_s8(q10), c1 = vreinterpretq_s64_s8(q11);            \
+        const int8x16_t w0 = vreinterpretq_s8_s64(vzip1q_s64(a0, c0));                             \
+        const int8x16_t w1 = vreinterpretq_s8_s64(vzip2q_s64(a0, c0));                             \
+        const int8x16_t w2 = vreinterpretq_s8_s64(vzip1q_s64(a1, c1));                             \
+        const int8x16_t w3 = vreinterpretq_s8_s64(vzip2q_s64(a1, c1));                             \
+        const int32_t sa[4] = {sc[0][2 * (J)], sc[0][2 * (J)], sc[1][2 * (J)], sc[1][2 * (J)]};    \
+        const int32x4_t s_lo = vld1q_s32(sa);                                                      \
+        for (size_t sp = 0; sp < 2; ++sp) {                                                        \
+            const int8x16_t* xv = a.x[sp] + 4 * (J);                                               \
+            if (T::kSplit) {                                                                       \
+                const int32_t sb[4] = {sc[0][2 * (J) + 1], sc[0][2 * (J) + 1], sc[1][2 * (J) + 1], sc[1][2 * (J) + 1]}; \
+                int32x4_t lo = vmmlaq_s32(vdupq_n_s32(0), w0, xv[0]);                              \
+                lo = vmmlaq_s32(lo, w1, xv[1]);                                                    \
+                int32x4_t hi = vmmlaq_s32(vdupq_n_s32(0), w2, xv[2]);                              \
+                hi = vmmlaq_s32(hi, w3, xv[3]);                                                    \
+                iacc[sp] = vmlaq_s32(iacc[sp], lo, s_lo);                                          \
+                iacc[sp] = vmlaq_s32(iacc[sp], hi, vld1q_s32(sb));                                 \
+            } else {                                                                               \
+                int32x4_t g = vmmlaq_s32(vdupq_n_s32(0), w0, xv[0]);                               \
+                g = vmmlaq_s32(g, w1, xv[1]);                                                      \
+                g = vmmlaq_s32(g, w2, xv[2]);                                                      \
+                g = vmmlaq_s32(g, w3, xv[3]);                                                      \
+                iacc[sp] = vmlaq_s32(iacc[sp], g, s_lo);                                           \
+            }                                                                                      \
+        }                                                                                          \
+    }
+
+template <typename T>
+JXVGPU_NEON_I8MM_FN inline void tile_i8mm_4x4(const typename T::Blk* const* rows, const PackedActK4* xa,
+                                              const jxvgpu_act_q8_k_block_t* const* xs, size_t nsb,
+                                              float* const* outs) noexcept {
+    float32x4_t facc[2][2];
+    for (size_t i = 0; i < 2; ++i)
+        for (size_t k = 0; k < 2; ++k) facc[i][k] = vdupq_n_f32(0.0f);
+    for (size_t b = 0; b < nsb; ++b) {
+        const PackedActK4& a = xa[b];
+        for (size_t rp = 0; rp < 2; ++rp) {
+            const typename T::Blk& r0b = rows[2 * rp][b];
+            const typename T::Blk& r1b = rows[2 * rp + 1][b];
+            int32_t sc[2][16];
+            uint8_t mn[2][8];
+            T::iscales(r0b, sc[0], mn[0]);
+            T::iscales(r1b, sc[1], mn[1]);
+            int32x4_t iacc[2] = {vdupq_n_s32(0), vdupq_n_s32(0)};
+            JXVGPU_Q8K_I8MM_STEP(0) JXVGPU_Q8K_I8MM_STEP(1) JXVGPU_Q8K_I8MM_STEP(2) JXVGPU_Q8K_I8MM_STEP(3)
+            JXVGPU_Q8K_I8MM_STEP(4) JXVGPU_Q8K_I8MM_STEP(5) JXVGPU_Q8K_I8MM_STEP(6) JXVGPU_Q8K_I8MM_STEP(7)
+            const float d0 = T::d(r0b), d1 = T::d(r1b);
+            const float m0 = T::kHasMin ? T::dmin(r0b) : 0.0f, m1 = T::kHasMin ? T::dmin(r1b) : 0.0f;
+            for (size_t sp = 0; sp < 2; ++sp) {
+                const float y0 = a.dy[2 * sp], y1 = a.dy[2 * sp + 1];
+                const float sv[4] = {d0 * y0, d0 * y1, d1 * y0, d1 * y1};
+                facc[rp][sp] = vfmaq_f32(facc[rp][sp], vcvtq_f32_s32(iacc[sp]), vld1q_f32(sv));
+                if (T::kHasMin) {
+                    const int16_t* b0 = xs[2 * sp][b].bsums;
+                    const int16_t* b1 = xs[2 * sp + 1][b].bsums;
+                    const float mv[4] = {
+                        m0 * y0 * static_cast<float>(bsums_dot_mins(b0, mn[0])),
+                        m0 * y1 * static_cast<float>(bsums_dot_mins(b1, mn[0])),
+                        m1 * y0 * static_cast<float>(bsums_dot_mins(b0, mn[1])),
+                        m1 * y1 * static_cast<float>(bsums_dot_mins(b1, mn[1]))};
+                    facc[rp][sp] = vsubq_f32(facc[rp][sp], vld1q_f32(mv));
+                }
+            }
+        }
+    }
+    for (size_t rp = 0; rp < 2; ++rp)
+        for (size_t sp = 0; sp < 2; ++sp) {
+            float v[4];
+            vst1q_f32(v, facc[rp][sp]);
+            outs[2 * sp][2 * rp] = v[0];
+            outs[2 * sp + 1][2 * rp] = v[1];
+            outs[2 * sp][2 * rp + 1] = v[2];
+            outs[2 * sp + 1][2 * rp + 1] = v[3];
+        }
+}
+
+template <typename T>
+JXVGPU_NEON_I8MM_FN inline void gemm_i8mm(const typename T::Blk* base, const jxvgpu_act_q8_k_block_t* qx, float* out,
+                                          size_t seq_len, size_t out_rows, size_t nsb, size_t out_stride,
+                                          PackedActK4* packed) noexcept {
+    const size_t full_s = seq_len / 4 * 4, full_r = out_rows / 4 * 4;
+    for (size_t s0 = 0; s0 < full_s; s0 += 4) {
+        const jxvgpu_act_q8_k_block_t* xs[4];
+        for (size_t s = 0; s < 4; ++s) xs[s] = qx + (s0 + s) * nsb;
+        pack_actk4(xs, nsb, packed);
+        for (size_t r0 = 0; r0 < full_r; r0 += 4) {
+            const typename T::Blk* rows[4];
+            for (size_t r = 0; r < 4; ++r) rows[r] = base + (r0 + r) * nsb;
+            float* outs[4];
+            for (size_t s = 0; s < 4; ++s) outs[s] = out + (s0 + s) * out_stride + r0;
+            tile_i8mm_4x4<T>(rows, packed, xs, nsb, outs);
+        }
+        for (size_t r = full_r; r < out_rows; ++r)
+            for (size_t s = 0; s < 4; ++s) {
+                const typename T::Blk* one_row[1] = {base + r * nsb};
+                const jxvgpu_act_q8_k_block_t* one_x[1] = {xs[s]};
+                float* one_out[1] = {out + (s0 + s) * out_stride + r};
+                tile_sdot<T, 1, 1>(one_row, one_x, nsb, one_out);
+            }
+    }
+    if (full_s < seq_len) {
+        gemm_sdot<T>(base, qx + full_s * nsb, out + full_s * out_stride, seq_len - full_s, out_rows, nsb, out_stride);
+    }
+}
+#endif
+
 template <typename T>
 jxvgpu_status_t gemm(const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
                      size_t seq_len, size_t out_rows, size_t nsb, size_t out_stride) noexcept {
@@ -2244,6 +2531,16 @@ jxvgpu_status_t gemm(const void* w, const jxvgpu_act_q8_k_block_t* qx, float* ou
     if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
     if (w == nullptr || (nsb > 0 && qx == nullptr) || out == nullptr) return JXVGPU_STATUS_INVALID_ARG;
     const auto* base = static_cast<const typename T::Blk*>(w);
+#if JXVGPU_NEON_HAS_I8MM_VARIANT
+    if (seq_len >= 4 && out_rows >= 4 && neon_cpu_has_i8mm() && neon_cpu_has_dotprod()) {
+        auto* packed = static_cast<PackedActK4*>(std::aligned_alloc(16, nsb * sizeof(PackedActK4)));
+        if (packed != nullptr) {
+            gemm_i8mm<T>(base, qx, out, seq_len, out_rows, nsb, out_stride, packed);
+            std::free(packed);
+            return JXVGPU_STATUS_OK;
+        }
+    }
+#endif
 #if JXVGPU_NEON_HAS_DOTPROD_VARIANT
     if (neon_cpu_has_dotprod()) {
         gemm_sdot<T>(base, qx, out, seq_len, out_rows, nsb, out_stride);
