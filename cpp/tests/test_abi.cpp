@@ -1708,7 +1708,9 @@ int main() {
         if (jxvgpu_quantize_act_q8_k_f32_scalar(nullptr, nullptr, 1) != JXVGPU_STATUS_INVALID_ARG) {
             return fail("quantize_act_q8_k nullptr must return INVALID_ARG");
         }
-        if (jxvgpu_quantize_act_q8_k_f32_avx2(nullptr, nullptr, 1) != JXVGPU_STATUS_INVALID_ARG) {
+        // The AVX2 kernel is compiled only on x86; elsewhere it reports UNSUPPORTED_ISA.
+        if (cpu.avx2_fma && cpu.f16c &&
+            jxvgpu_quantize_act_q8_k_f32_avx2(nullptr, nullptr, 1) != JXVGPU_STATUS_INVALID_ARG) {
             return fail("quantize_act_q8_k avx2 nullptr must return INVALID_ARG");
         }
         {
