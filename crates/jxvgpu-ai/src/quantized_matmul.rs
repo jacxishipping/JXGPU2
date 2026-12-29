@@ -601,6 +601,14 @@ impl QuantizedWeightMatrix {
                 });
                 out
             }
+            WeightFormat::Q6K if cfg!(target_arch = "aarch64") => {
+                let sbpr = in_f / 256;
+                let mut out = vec![0u8; groups * sbpr * 3360];
+                parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
+                    repack_q6_k_neon_range(src, part, row_bytes, sbpr, lo, hi);
+                });
+                out
+            }
             WeightFormat::Q6K => {
                 let sbpr = in_f / 256;
                 let mut out = vec![0u8; groups * sbpr * 3360];
@@ -1639,14 +1647,15 @@ pub(crate) fn packed_layout_supported(format: WeightFormat, dispatcher: &SimdDis
     dispatcher.supports_vnni_packed()
         || (matches!(format, WeightFormat::Q4_0)
             && (dispatcher.supports_avx2_packed_q4_0() || dispatcher.supports_neon_packed_q4_0()))
-        || (matches!(format, WeightFormat::Q4K) && dispatcher.supports_neon_packed_q4_k())
+        || (matches!(format, WeightFormat::Q4K | WeightFormat::Q6K)
+            && dispatcher.supports_neon_packed_q4_k())
 }
 
 /// True when a packed matrix of `format` runs through the ActQ8_K path with the AArch64 packed
 /// kernels (instead of the x86 packed ActQ8_0 kernels).
 #[inline]
 fn q8_k_packed_format(format: WeightFormat) -> bool {
-    cfg!(target_arch = "aarch64") && matches!(format, WeightFormat::Q4K)
+    cfg!(target_arch = "aarch64") && matches!(format, WeightFormat::Q4K | WeightFormat::Q6K)
 }
 
 /// Byte size of the VNNI packed layout for `format`, or `None` when the format/dimensions are
@@ -1876,6 +1885,9 @@ fn matvec_weight_chunk_q8_k(
         WeightFormat::Q4K if packed => {
             dispatcher.dispatch_matvec_q4_k_q8_k_neon_packed(w_chunk, qx, out)
         }
+        WeightFormat::Q6K if packed => {
+            dispatcher.dispatch_matvec_q6_k_q8_k_neon_packed(w_chunk, qx, out)
+        }
         WeightFormat::Q3K => dispatcher.dispatch_matvec_q3_k_q8_k(w_chunk, qx, out),
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_q8_k(w_chunk, qx, out),
         WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_q8_k(w_chunk, qx, out),
@@ -1902,6 +1914,9 @@ fn matmul_weight_chunk_q8_k(
     match fmt {
         WeightFormat::Q4K if packed => {
             dispatcher.dispatch_matmul_q4_k_q8_k_neon_packed(w_chunk, qx, out, seq_len, out_rows)
+        }
+        WeightFormat::Q6K if packed => {
+            dispatcher.dispatch_matmul_q6_k_q8_k_neon_packed(w_chunk, qx, out, seq_len, out_rows)
         }
         WeightFormat::Q3K => {
             dispatcher.dispatch_matmul_q3_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
@@ -2334,6 +2349,50 @@ fn repack_q4_k_neon_range(
                             for u in 0..4usize {
                                 dst[sub + 80 + c * 128 + 16 * t + 4 * r + u] =
                                     qs[32 * c + 4 * t + u];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Repacks `rg_lo..rg_hi` 16-row groups of Q6_K super-blocks into the AArch64 packed layout:
+/// each 3360-byte column holds four 840-byte 4-row sub-groups of f16 `d` x4, scales
+/// `sc[i][r]`, then per half `nh` the 16 `QL[t]` and 8 `QH[t]` vectors whose byte `4r + u` is
+/// `ql_r[64nh + 4t + u]` / `qh_r[32nh + 4t + u]`.
+fn repack_q6_k_neon_range(
+    src: &[u8],
+    dst: &mut [u8],
+    row_bytes: usize,
+    sbpr: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+) {
+    for rg in rg_lo..rg_hi {
+        let group_dst = (rg - rg_lo) * sbpr * 3360;
+        for b in 0..sbpr {
+            for g in 0..4usize {
+                let sub = group_dst + b * 3360 + g * 840;
+                for r in 0..4usize {
+                    let s = (rg * 16 + g * 4 + r) * row_bytes + b * 210;
+                    let (ql, qh) = (&src[s..s + 128], &src[s + 128..s + 192]);
+                    let sc = &src[s + 192..s + 208];
+                    dst[sub + 2 * r..sub + 2 * r + 2].copy_from_slice(&src[s + 208..s + 210]);
+                    for i in 0..16usize {
+                        dst[sub + 8 + 4 * i + r] = sc[i];
+                    }
+                    for nh in 0..2usize {
+                        let base = sub + 72 + nh * 384;
+                        for t in 0..16usize {
+                            for u in 0..4usize {
+                                dst[base + 16 * t + 4 * r + u] = ql[64 * nh + 4 * t + u];
+                            }
+                        }
+                        for t in 0..8usize {
+                            for u in 0..4usize {
+                                dst[base + 256 + 16 * t + 4 * r + u] = qh[32 * nh + 4 * t + u];
                             }
                         }
                     }
@@ -2811,6 +2870,37 @@ fn dequantize_row_vnni_packed(
                         let mbit = (nh * 4 + j) as u32;
                         let qv = q2 - if (hb & (1u8 << mbit)) != 0 { 0 } else { 4 };
                         dst[sb * 256 + s * 16 + w] = d * sc * qv as f32;
+                    }
+                }
+            }
+        }
+        WeightFormat::Q6K if cfg!(target_arch = "aarch64") => {
+            let sbpr = in_features / 256;
+            let (g, rr) = (r / 4, r % 4);
+            for sb in 0..sbpr {
+                let sub = (rg * sbpr + sb) * 3360 + g * 840;
+                let d = f16_to_f32(u16::from_le_bytes([
+                    raw[sub + 2 * rr],
+                    raw[sub + 2 * rr + 1],
+                ]));
+                for nh in 0..2usize {
+                    let base = sub + 72 + nh * 384;
+                    for l in 0..32usize {
+                        let (t, u) = (l / 4, l % 4);
+                        let l0 = raw[base + 16 * t + 4 * rr + u];
+                        let l1 = raw[base + 16 * (t + 8) + 4 * rr + u];
+                        let h = raw[base + 256 + 16 * t + 4 * rr + u];
+                        let qv = [
+                            (l0 & 0x0F) | ((h & 3) << 4),
+                            (l1 & 0x0F) | (((h >> 2) & 3) << 4),
+                            (l0 >> 4) | (((h >> 4) & 3) << 4),
+                            (l1 >> 4) | ((h >> 6) << 4),
+                        ];
+                        for (k, q) in qv.iter().enumerate() {
+                            let w = 128 * nh + 32 * k + l;
+                            let sc = raw[sub + 8 + 4 * (w / 16) + rr] as i8 as f32;
+                            dst[sb * 256 + w] = d * sc * (*q as i32 - 32) as f32;
+                        }
                     }
                 }
             }
@@ -3837,6 +3927,86 @@ mod tests {
         )
         .expect("packed swiglu");
         close(&g0, &g1);
+
+        // Q6_K: deterministic raw super-blocks through the same paths.
+        let sbpr = in_f / 256;
+        let mut q6 = Vec::with_capacity(out_f * sbpr * 210);
+        for r in 0..out_f {
+            for b in 0..sbpr {
+                let seed = r * 61 + b * 19;
+                for i in 0..192 {
+                    q6.push(((seed + i * 13 + 7) % 256) as u8);
+                }
+                for j in 0..16 {
+                    q6.push((((seed + j * 5) % 32) as i32 - 16) as i8 as u8);
+                }
+                q6.extend_from_slice(&f32_to_f16(0.004 + 0.001 * (r % 4) as f32).to_le_bytes());
+            }
+        }
+        let mk6 = || QuantizedWeightMatrix {
+            out_features: out_f,
+            in_features: in_f,
+            format: WeightFormat::Q6K,
+            row_bytes: sbpr * 210,
+            bytes: WeightBytes::Owned(Arc::new(q6.clone())),
+            vnni_packed: false,
+            _mem_guard: None,
+        };
+        let plain6 = mk6();
+        let packed6 = mk6().into_vnni_packed();
+        assert!(packed6.is_vnni_packed());
+        for r in 0..out_f {
+            let mut a = vec![0.0f32; in_f];
+            let mut b = vec![0.0f32; in_f];
+            plain6
+                .dequantize_row_to_f32(r, &mut a)
+                .expect("plain q6 row");
+            packed6
+                .dequantize_row_to_f32(r, &mut b)
+                .expect("packed q6 row");
+            assert_eq!(a, b, "q6 row {r}");
+        }
+        for seq in [1usize, 2, 3, 5] {
+            let x: Vec<f32> = (0..seq * in_f)
+                .map(|i| ((i * 11 % 83) as f32 - 41.0) * 0.01)
+                .collect();
+            let mut a = vec![0.0f32; seq * out_f];
+            let mut b = vec![0.0f32; seq * out_f];
+            plain6
+                .linear_forward(&x, seq, &mut a, &disp, Some(&executor))
+                .expect("plain q6");
+            packed6
+                .linear_forward(&x, seq, &mut b, &disp, Some(&executor))
+                .expect("packed q6");
+            close(&a, &b);
+        }
+        let (mut q2, mut k2, mut v2) = (vec![0.0; out_f], vec![0.0; out_f], vec![0.0; out_f]);
+        let (mut q3, mut k3, mut v3) = (vec![0.0; out_f], vec![0.0; out_f], vec![0.0; out_f]);
+        QuantizedWeightMatrix::linear_forward_triple_vec(
+            &plain,
+            &plain,
+            &plain6,
+            &x,
+            &mut q2,
+            &mut k2,
+            &mut v2,
+            &disp,
+            Some(&executor),
+        )
+        .expect("plain triple q6");
+        QuantizedWeightMatrix::linear_forward_triple_vec(
+            &packed,
+            &plain,
+            &packed6,
+            &x,
+            &mut q3,
+            &mut k3,
+            &mut v3,
+            &disp,
+            Some(&executor),
+        )
+        .expect("packed triple q6");
+        close(&v2, &v3);
     }
 
     /// Builds a deterministic, valid raw Q4_K weight matrix. `from_f32` cannot quantize
