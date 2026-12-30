@@ -2184,7 +2184,8 @@ fn repack_q5_0_neon_range(
                         let (r, q) = neon_q4_lane(vi, j);
                         let s = blk(r);
                         dst[sub + 8 + 16 * vi + j] = src[s + 6 + q];
-                        let qh = u32::from_le_bytes([src[s + 2], src[s + 3], src[s + 4], src[s + 5]]);
+                        let qh =
+                            u32::from_le_bytes([src[s + 2], src[s + 3], src[s + 4], src[s + 5]]);
                         let lo_bit = 1 - ((qh >> q) & 1) as u8;
                         let hi_bit = 1 - ((qh >> (q + 16)) & 1) as u8;
                         dst[sub + 72 + j] |= (lo_bit << (2 * vi)) | (hi_bit << (2 * vi + 1));
