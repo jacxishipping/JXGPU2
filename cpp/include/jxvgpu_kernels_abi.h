@@ -628,6 +628,14 @@ jxvgpu_status_t jxvgpu_quantize_act_q8_k_f32_scalar(
 jxvgpu_status_t jxvgpu_quantize_act_q8_k_f32_avx2(
     const float* x, jxvgpu_act_q8_k_block_t* out_blocks, size_t num_blocks);
 /* ARM64 packed Q6_K x ActQ8_K (rows in lanes, 3360 bytes per 16-row super-block column). */
+/* Q3_K x ActQ8_K on the AArch64 packed layout (1824-byte 16-row columns of four 456-byte
+ * 4-row sub-groups). */
+jxvgpu_status_t jxvgpu_kernel_matvec_q3_k_q8_k_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t out_rows, size_t superblocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q3_k_q8_k_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t superblocks_per_row, size_t out_stride);
 jxvgpu_status_t jxvgpu_kernel_matvec_q6_k_q8_k_neon_packed(
     const void* w_packed, const jxvgpu_act_q8_k_block_t* qx, float* out,
     size_t out_rows, size_t superblocks_per_row);
