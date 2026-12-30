@@ -739,6 +739,25 @@ impl QuantizedWeightMatrix {
         dispatcher: &SimdDispatcher,
         executor: Option<&ParallelExecutor>,
     ) -> JxResult<()> {
+        let t = prof::start();
+        let r = self.linear_forward_impl(input, seq_len, out, dispatcher, executor);
+        prof::stop(t, seq_len, || {
+            format!(
+                "single {} {}x{} packed={}",
+                self.format, self.out_features, self.in_features, self.vnni_packed
+            )
+        });
+        r
+    }
+
+    fn linear_forward_impl(
+        &self,
+        input: &[f32],
+        seq_len: usize,
+        out: &mut [f32],
+        dispatcher: &SimdDispatcher,
+        executor: Option<&ParallelExecutor>,
+    ) -> JxResult<()> {
         if input.len() != seq_len * self.in_features || out.len() != seq_len * self.out_features {
             return Err(JxError::InvalidArgument(
                 "linear_forward input/output dimension mismatch".into(),
@@ -1193,7 +1212,33 @@ impl QuantizedWeightMatrix {
     /// 2 redundant quantizations and 2 thread-pool barriers per transformer layer).
     /// Falls back cleanly to 3 sequential `linear_forward` calls when any matrix is not `ActQ8_0`-eligible.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn linear_forward_triple_vec(
+        wq: &Self,
+        wk: &Self,
+        wv: &Self,
+        input: &[f32],
+        out_q: &mut [f32],
+        out_k: &mut [f32],
+        out_v: &mut [f32],
+        dispatcher: &SimdDispatcher,
+        executor: Option<&ParallelExecutor>,
+    ) -> JxResult<()> {
+        let t = prof::start();
+        let r = Self::linear_forward_triple_vec_impl(
+            wq, wk, wv, input, out_q, out_k, out_v, dispatcher, executor,
+        );
+        prof::stop(t, 1, || {
+            format!(
+                "triple {}/{}/{} packed={}/{}/{}",
+                wq.format, wk.format, wv.format, wq.vnni_packed, wk.vnni_packed, wv.vnni_packed
+            )
+        });
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_forward_triple_vec_impl(
         wq: &Self,
         wk: &Self,
         wv: &Self,
@@ -1468,6 +1513,28 @@ impl QuantizedWeightMatrix {
     /// computes `out_gate[i] = silu(gate[i]) * up[i]` in-place while hot in L1d cache.
     #[allow(clippy::too_many_arguments)]
     pub fn linear_forward_swiglu_vec(
+        w_gate: &Self,
+        w_up: &Self,
+        input: &[f32],
+        out_gate: &mut [f32],
+        up_scratch: &mut [f32],
+        dispatcher: &SimdDispatcher,
+        executor: Option<&ParallelExecutor>,
+    ) -> JxResult<()> {
+        let t = prof::start();
+        let r = Self::linear_forward_swiglu_vec_impl(
+            w_gate, w_up, input, out_gate, up_scratch, dispatcher, executor,
+        );
+        prof::stop(t, 1, || {
+            format!(
+                "swiglu {}/{} packed={}/{}",
+                w_gate.format, w_up.format, w_gate.vnni_packed, w_up.vnni_packed
+            )
+        });
+        r
+    }
+
+    fn linear_forward_swiglu_vec_impl(
         w_gate: &Self,
         w_up: &Self,
         input: &[f32],
@@ -4873,5 +4940,58 @@ mod tests {
         )
         .expect("fused swiglu q8_k");
         assert_eq!(g_ref, g_fused, "fused SwiGLU != sequential");
+    }
+}
+
+/// EXPERIMENT: decode-time matmul profile, enabled by `JXVGPU_PROFILE=1`.
+pub mod prof {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    fn enabled() -> bool {
+        static E: OnceLock<bool> = OnceLock::new();
+        *E.get_or_init(|| std::env::var_os("JXVGPU_PROFILE").is_some())
+    }
+
+    fn table() -> &'static Mutex<HashMap<String, (u64, f64)>> {
+        static T: OnceLock<Mutex<HashMap<String, (u64, f64)>>> = OnceLock::new();
+        T.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn start() -> Option<Instant> {
+        if enabled() {
+            Some(Instant::now())
+        } else {
+            None
+        }
+    }
+
+    pub fn stop(t: Option<Instant>, seq_len: usize, key: impl FnOnce() -> String) {
+        if let Some(t) = t {
+            if seq_len != 1 {
+                return;
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6;
+            let mut g = table().lock().unwrap();
+            let e = g.entry(key()).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += us;
+        }
+    }
+
+    pub fn report() -> String {
+        let g = table().lock().unwrap();
+        let mut v: Vec<_> = g.iter().collect();
+        v.sort_by(|a, b| b.1 .1.partial_cmp(&a.1 .1).unwrap());
+        let mut out = String::new();
+        for (k, (n, us)) in v {
+            out.push_str(&format!(
+                "PROF {k}: calls={n} total_ms={:.1} avg_us={:.1}\n",
+                us / 1e3,
+                us / *n as f64
+            ));
+        }
+        out
     }
 }

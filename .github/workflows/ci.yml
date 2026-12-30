@@ -440,6 +440,13 @@ jobs:
             echo "::warning::Pinned llama.cpp download/checksum failed; falling back to recorded-baseline self-regression check."
           fi
 
+      - name: EXPERIMENT decode profile
+        run: |
+          for m in tinyllama-q4_0 tinyllama-q2_k; do
+            echo "PROF === $m"
+            JXVGPU_PROFILE=1 ./target/release/jxvgpu infer --model /tmp/models/$m.gguf --prompt "Once upon a time" --max-tokens 48 --temperature 0.0 --ctx 256 --threads 2 2>&1 | grep -E "PROF|Decode"
+          done
+
       - name: Run benchmark regression guard
         run: |
           set -euo pipefail

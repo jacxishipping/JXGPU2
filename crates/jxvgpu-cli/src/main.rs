@@ -1892,7 +1892,11 @@ fn run(cli: Cli) -> Result<bool, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    let res = run(cli);
+    if std::env::var_os("JXVGPU_PROFILE").is_some() {
+        eprint!("{}", jxvgpu_ai::quantized_matmul::prof::report());
+    }
+    match res {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(err) => {
