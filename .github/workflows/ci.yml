@@ -420,6 +420,10 @@ jobs:
             echo "::warning::Pinned llama.cpp download/checksum failed; falling back to recorded-baseline self-regression check."
           fi
 
+      - name: EXPERIMENT GEMV profile
+        run: |
+          cargo test --release -p jxvgpu-ai --lib gemv_profile -- --ignored --nocapture 2>&1 | grep PROFILE
+
       - name: Run benchmark regression guard
         run: |
           set -euo pipefail
