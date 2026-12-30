@@ -1381,7 +1381,7 @@ impl SimdDispatcher {
         }
     }
 
-    /// GGML Q2_K x ActQ8_K GEMV (NEON SDOT/i8mm; scalar elsewhere for now).
+    /// GGML Q2_K x ActQ8_K GEMV (NEON SDOT/i8mm, AVX2, scalar).
     pub fn dispatch_matvec_q2_k_q8_k(
         &self,
         w: &[u8],
@@ -1390,6 +1390,8 @@ impl SimdDispatcher {
     ) -> JxResult<()> {
         if self.selected_isa == SimdTier::Neon {
             CppKernelBridge::matvec_q2_k_q8_k_neon(w, qx, out)
+        } else if self.supports_q8_k_gemv() {
+            CppKernelBridge::matvec_q2_k_q8_k_avx2(w, qx, out)
         } else {
             CppKernelBridge::matvec_q2_k_q8_k_scalar(w, qx, out)
         }
@@ -1407,6 +1409,8 @@ impl SimdDispatcher {
     ) -> JxResult<()> {
         if self.selected_isa == SimdTier::Neon {
             CppKernelBridge::matmul_q2_k_q8_k_neon(w, qx, out, seq_len, out_rows, out_rows)
+        } else if self.supports_q8_k_gemv() {
+            CppKernelBridge::matmul_q2_k_q8_k_avx2(w, qx, out, seq_len, out_rows, out_rows)
         } else {
             CppKernelBridge::matmul_q2_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
         }

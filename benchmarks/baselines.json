@@ -65,6 +65,17 @@
       },
       "sha256": "aa54a5fb99ace5b964859cf072346631b2da6109715a805d07161d157c66ce7f",
       "note": "Raced on the Linux ARM64 job only; floors leave room for CI noise while catching a loss of the packed K-quant kernels (local ARM: ~1.06x / 1.25x decode)."
+    },
+    "tinyllama-q2_k.gguf": {
+      "thresholds": {
+        "min_decode_ratio_vs_llamacpp": 0.3,
+        "min_prefill_ratio_vs_llamacpp": 0.15,
+        "min_decode_tokens_per_sec": 6.0,
+        "min_prefill_tokens_per_sec": 8.0,
+        "self_regression_fraction": 0.4
+      },
+      "sha256": "030a469a63576d59f601ef5608846b7718eaa884dd820e9aa7493efec1788afa",
+      "note": "Raced on the Linux x86 guard and ARM64 jobs; lenient floors until CI history settles (local ARM ~1.16x decode)."
     }
   }
 }
