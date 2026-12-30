@@ -4097,6 +4097,11 @@ mod tests {
         ];
         for (fmt, plain) in cases {
             let packed = plain.clone().into_vnni_packed();
+            if cfg!(target_arch = "x86_64") && fmt == WeightFormat::Q6K {
+                // x86 keeps Q6_K unpacked (see `into_vnni_packed`).
+                assert!(!packed.is_vnni_packed());
+                continue;
+            }
             assert!(packed.is_vnni_packed(), "{fmt:?} was not packed");
             if fmt == WeightFormat::Q4K {
                 assert_eq!(packed.storage_bytes(), (out_f / 16) * (in_f / 256) * 2368);
