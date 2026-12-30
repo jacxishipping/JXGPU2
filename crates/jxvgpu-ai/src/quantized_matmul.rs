@@ -2726,12 +2726,14 @@ fn repack_q6_k_range(
                     let qh = &rp[128 + n_half * 32..][..32];
                     let shift = blk32 * 2;
                     for c in 0..8usize {
-                        let mut mask = 0u8;
                         for k in 0..4usize {
                             let l = c * 4 + k;
-                            mask |= ((qh[l] >> shift) & 3) << (k * 2);
+                            let idx = 256 + (c / 4) * 64 + lane * 4 + k;
+                            if c % 4 == 0 {
+                                gp[idx] = 0;
+                            }
+                            gp[idx] |= ((qh[l] >> shift) & 3) << ((c % 4) * 2);
                         }
-                        gp[256 + c * 16 + lane] = mask;
                     }
                 }
             }
@@ -3271,8 +3273,8 @@ fn dequantize_row_vnni_packed(
                                 2 => p1 & 0x0F,
                                 _ => p1 >> 4,
                             };
-                            let mask = gp[256 + c * 16 + lane];
-                            let high2 = (mask >> (2 * k)) & 3;
+                            let plane = gp[256 + (c / 4) * 64 + lane * 4 + k];
+                            let high2 = (plane >> (2 * (c % 4))) & 3;
                             let q = (low | (high2 << 4)) as i32 - 32;
                             dst[sb * 256 + g * 32 + l] = d * sc * q as f32;
                         }
