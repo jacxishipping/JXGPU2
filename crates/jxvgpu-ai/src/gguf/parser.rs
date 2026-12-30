@@ -125,6 +125,11 @@ impl GgufFile {
                     .ok_or_else(|| JxError::InvalidArgument("GGUF tensor numel overflow".into()))?;
                 dimensions.push(d_u64);
             }
+            // Newer llama.cpp tools (e.g. llama-quantize) write every tensor at rank 4 with
+            // trailing unit dimensions ([2048, 32000, 1, 1]); they carry no data, so drop them.
+            while dimensions.len() > 1 && dimensions.last() == Some(&1) {
+                dimensions.pop();
+            }
             let ggml_type = GgmlType::from_u32(cursor.read_u32()?)?;
             let offset = cursor.read_u64()?;
             let size_bytes = ggml_type.byte_size_for_elements(numel)?;
