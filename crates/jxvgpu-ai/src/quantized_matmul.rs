@@ -478,6 +478,10 @@ impl QuantizedWeightMatrix {
         if self.vnni_packed || !self.out_features.is_multiple_of(16) {
             return self;
         }
+        // EXPERIMENT: x86 Q3_K stays unpacked (ActQ8_K AVX2 path).
+        if cfg!(target_arch = "x86_64") && self.format == WeightFormat::Q3K {
+            return self;
+        }
         if matches!(
             self.format,
             WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
