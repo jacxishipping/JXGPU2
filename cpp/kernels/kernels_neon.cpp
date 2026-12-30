@@ -2833,13 +2833,14 @@ JXVGPU_NEON_I8MM_FN inline void pack_pairs4(const jxvgpu_act_q8_0_block_t* const
 }
 
 /* 4 tokens against one 16-row group with SMMLA: tiles {r_a s0, r_a s1, r_b s0, r_b s1}. */
-JXVGPU_NEON_I8MM_FN inline void group_gemm4(const uint8_t* grp, const ActPairs4* xa, size_t bpr,
+template <size_t NP>
+JXVGPU_NEON_I8MM_FN inline void group_gemm_np(const uint8_t* grp, const ActPairs4* xa, size_t bpr,
                                             float* const* outs) noexcept {
     /* acc[g][rp][p]: sub-group g, row pair rp (rows 4g+2rp, 4g+2rp+1), token pair p. */
-    float32x4_t acc[4][2][2];
+    float32x4_t acc[4][2][NP];
     for (size_t g = 0; g < 4; ++g)
         for (size_t rp = 0; rp < 2; ++rp)
-            for (size_t p = 0; p < 2; ++p) acc[g][rp][p] = vdupq_n_f32(0.0f);
+            for (size_t p = 0; p < NP; ++p) acc[g][rp][p] = vdupq_n_f32(0.0f);
     for (size_t b = 0; b < bpr; ++b) {
         const uint8_t* col = grp + b * kColBytes;
         const ActPairs4& a = xa[b];
@@ -2854,7 +2855,7 @@ JXVGPU_NEON_I8MM_FN inline void group_gemm4(const uint8_t* grp, const ActPairs4*
             const int8x16_t v3 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 56));
             const int8x16_t r01k0 = lo4(v0), r01k16 = hi4(v0), r01k8 = lo4(v2), r01k24 = hi4(v2);
             const int8x16_t r23k0 = lo4(v1), r23k16 = hi4(v1), r23k8 = lo4(v3), r23k24 = hi4(v3);
-            for (size_t p = 0; p < 2; ++p) {
+            for (size_t p = 0; p < NP; ++p) {
                 int32x4_t t01 = vmmlaq_s32(vdupq_n_s32(0), r01k0, a.b[p][0]);
                 int32x4_t t23 = vmmlaq_s32(vdupq_n_s32(0), r23k0, a.b[p][0]);
                 t01 = vmmlaq_s32(t01, r01k8, a.b[p][1]);
@@ -2870,7 +2871,7 @@ JXVGPU_NEON_I8MM_FN inline void group_gemm4(const uint8_t* grp, const ActPairs4*
     }
     for (size_t g = 0; g < 4; ++g)
         for (size_t rp = 0; rp < 2; ++rp)
-            for (size_t p = 0; p < 2; ++p) {
+            for (size_t p = 0; p < NP; ++p) {
                 float v[4];
                 vst1q_f32(v, acc[g][rp][p]);
                 const size_t r = 4 * g + 2 * rp;
@@ -2881,21 +2882,50 @@ JXVGPU_NEON_I8MM_FN inline void group_gemm4(const uint8_t* grp, const ActPairs4*
             }
 }
 
+JXVGPU_NEON_I8MM_FN inline void group_gemm4(const uint8_t* grp, const ActPairs4* xa, size_t bpr,
+                                            float* const* outs) noexcept {
+    group_gemm_np<2>(grp, xa, bpr, outs);
+}
+
 JXVGPU_NEON_I8MM_FN inline void gemm_i8mm(const uint8_t* w, const jxvgpu_act_q8_0_block_t* qx, float* out,
                                           size_t seq_len, size_t groups, size_t bpr, size_t out_stride,
                                           ActPairs4* packed) noexcept {
     const size_t full = seq_len / 4 * 4;
+    const size_t rem = seq_len - full;
+    /* Leftover tokens are padded to the next pair (repeating the last token, extra outputs
+     * dropped in scratch) and run as an i8mm pair tile right after the last full tile, while
+     * that group's weights are still in L1. */
+    ActPairs4* tail = packed + bpr;
+    alignas(16) float scratch[kGroupRows];
+    if (rem > 1) {
+        const jxvgpu_act_q8_0_block_t* ts[4];
+        for (size_t t = 0; t < 4; ++t) ts[t] = qx + (full + (t < rem ? t : rem - 1)) * bpr;
+        pack_pairs4(ts, bpr, tail);
+    }
     for (size_t s0 = 0; s0 < full; s0 += 4) {
         const jxvgpu_act_q8_0_block_t* xs[4];
         for (size_t s = 0; s < 4; ++s) xs[s] = qx + (s0 + s) * bpr;
         pack_pairs4(xs, bpr, packed);
+        /* The 1-3 leftover tokens ride along with the last 4-token tile, group by group, so
+         * their SDOT pass reads weights the i8mm tile just pulled into L1. */
+        const bool fuse_tail = rem != 0 && s0 + 4 == full;
         for (size_t rg = 0; rg < groups; ++rg) {
             float* outs[4];
             for (size_t s = 0; s < 4; ++s) outs[s] = out + (s0 + s) * out_stride + rg * kGroupRows;
-            group_gemm4(w + rg * bpr * kColBytes, packed, bpr, outs);
+            const uint8_t* grp = w + rg * bpr * kColBytes;
+            group_gemm4(grp, packed, bpr, outs);
+            if (fuse_tail) {
+                float* touts[4];
+                for (size_t t = 0; t < 4; ++t)
+                    touts[t] = t < rem ? out + (full + t) * out_stride + rg * kGroupRows : scratch;
+                /* One leftover token is cheaper as SDOT than as a half-wasted pair tile. */
+                if (rem == 1) gemv_tokens(grp, qx + full * bpr, touts[0], 1, 1, bpr, out_stride);
+                else if (rem == 2) group_gemm_np<1>(grp, tail, bpr, touts);
+                else group_gemm_np<2>(grp, tail, bpr, touts);
+            }
         }
     }
-    if (full < seq_len) gemv_tokens(w, qx + full * bpr, out + full * out_stride, seq_len - full, groups, bpr, out_stride);
+    if (full == 0) gemv_tokens(w, qx, out, seq_len, groups, bpr, out_stride);
 }
 #endif
 
@@ -2952,7 +2982,7 @@ jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_neon_packed(
 #if JXVGPU_NEON_HAS_I8MM_VARIANT
     if (seq_len >= 4 && neon_cpu_has_i8mm()) {
         auto* packed = static_cast<jxvgpu_neon_q40p::ActPairs4*>(
-            std::aligned_alloc(16, blocks_per_row * sizeof(jxvgpu_neon_q40p::ActPairs4)));
+            std::aligned_alloc(16, 2 * blocks_per_row * sizeof(jxvgpu_neon_q40p::ActPairs4)));
         if (packed != nullptr) {
             jxvgpu_neon_q40p::gemm_i8mm(w, qx, out, seq_len, groups, blocks_per_row, out_stride, packed);
             std::free(packed);
@@ -3496,17 +3526,24 @@ JXVGPU_NEON_I8MM_FN inline void gemm_i8mm(const uint8_t* w, const jxvgpu_act_q8_
                                           size_t seq_len, size_t groups, size_t bpr, size_t out_stride,
                                           ActPairs4* packed) noexcept {
     const size_t full = seq_len / 4 * 4;
+    const size_t rem = seq_len - full;
     for (size_t s0 = 0; s0 < full; s0 += 4) {
         const jxvgpu_act_q8_0_block_t* xs[4];
         for (size_t s = 0; s < 4; ++s) xs[s] = qx + (s0 + s) * bpr;
         pack_pairs4(xs, bpr, packed);
+        /* The 1-3 leftover tokens ride along with the last 4-token tile, group by group, so
+         * their SDOT pass reads weights the i8mm tile just pulled into L1. */
+        const bool fuse_tail = rem != 0 && s0 + 4 == full;
         for (size_t rg = 0; rg < groups; ++rg) {
             float* outs[4];
             for (size_t s = 0; s < 4; ++s) outs[s] = out + (s0 + s) * out_stride + rg * kGroupRows;
-            group_gemm4(w + rg * bpr * kColBytes, packed, bpr, outs);
+            const uint8_t* grp = w + rg * bpr * kColBytes;
+            group_gemm4(grp, packed, bpr, outs);
+            if (fuse_tail)
+                gemv_tokens(grp, qx + full * bpr, out + full * out_stride + rg * kGroupRows, rem, 1, bpr, out_stride);
         }
     }
-    if (full < seq_len) gemv_tokens(w, qx + full * bpr, out + full * out_stride, seq_len - full, groups, bpr, out_stride);
+    if (full == 0) gemv_tokens(w, qx, out, seq_len, groups, bpr, out_stride);
 }
 #endif
 
