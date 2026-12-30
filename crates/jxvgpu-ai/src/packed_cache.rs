@@ -20,7 +20,7 @@ use crate::quantized_matmul::{
 
 // AArch64 caches hold the ARM Q4_0 packed layout, so they never share a layout id with x86.
 #[cfg(not(target_arch = "aarch64"))]
-const CACHE_LAYOUT_VERSION: u32 = 2;
+const CACHE_LAYOUT_VERSION: u32 = 3;
 #[cfg(target_arch = "aarch64")]
 const CACHE_LAYOUT_VERSION: u32 = 0x4152_0007;
 const FOOTER_MAGIC: &[u8; 8] = b"JXVPKEND";

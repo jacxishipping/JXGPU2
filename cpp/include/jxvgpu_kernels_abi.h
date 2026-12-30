@@ -388,6 +388,15 @@ jxvgpu_status_t jxvgpu_repack_vnni_q5_k(
 jxvgpu_status_t jxvgpu_repack_vnni_q3_k(
     const void* src, void* dst, size_t row_bytes, size_t superblocks_per_row,
     size_t rg_begin, size_t rg_end);
+jxvgpu_status_t jxvgpu_repack_vnni_q2_k(
+    const void* src, void* dst, size_t row_bytes, size_t superblocks_per_row,
+    size_t rg_begin, size_t rg_end);
+jxvgpu_status_t jxvgpu_kernel_matvec_q2_k_q8_0_avx512_vnni_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t superblocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q2_k_q8_0_avx512_vnni_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t superblocks_per_row, size_t out_stride);
 
 jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_q8_0_scalar(
     const void* w_q5, const jxvgpu_act_q8_0_block_t* qx, float* out,

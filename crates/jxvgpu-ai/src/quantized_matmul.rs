@@ -480,9 +480,17 @@ impl QuantizedWeightMatrix {
         }
         if matches!(
             self.format,
-            WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
+            WeightFormat::Q2K
+                | WeightFormat::Q3K
+                | WeightFormat::Q4K
+                | WeightFormat::Q5K
+                | WeightFormat::Q6K
         ) && !self.in_features.is_multiple_of(256)
         {
+            return self;
+        }
+        // Q2_K packs only for the x86 AVX-512 VNNI kernels.
+        if self.format == WeightFormat::Q2K && cfg!(target_arch = "aarch64") {
             return self;
         }
         if !self.in_features.is_multiple_of(32) {
@@ -616,6 +624,20 @@ impl QuantizedWeightMatrix {
                     .is_err()
                     {
                         repack_q5_k_range(src, part, row_bytes, sbpr, lo, hi);
+                    }
+                });
+                out
+            }
+            WeightFormat::Q2K => {
+                let sbpr = in_f / 256;
+                let mut out = vec![0u8; groups * sbpr * 1344];
+                parallel_row_groups(src.len(), groups, &mut out, |part, lo, hi| {
+                    if jxvgpu_core::ffi::CppKernelBridge::repack_vnni_q2_k(
+                        src, part, row_bytes, sbpr, lo, hi,
+                    )
+                    .is_err()
+                    {
+                        repack_q2_k_range(src, part, row_bytes, sbpr, lo, hi);
                     }
                 });
                 out
@@ -900,7 +922,7 @@ impl QuantizedWeightMatrix {
         }
 
         let use_act_q8_0 = dispatcher.supports_int8_avx2_gemv()
-            && Self::is_act_q8_0_format(fmt)
+            && Self::act_q8_0_ok(self)
             && in_f.is_multiple_of(32)
             && (seq_len <= 3
                 || vnni_packed
@@ -1335,9 +1357,9 @@ impl QuantizedWeightMatrix {
             && out_q.len() == wq.out_features
             && out_k.len() == wk.out_features
             && out_v.len() == wv.out_features
-            && Self::is_act_q8_0_format(wq.format)
-            && Self::is_act_q8_0_format(wk.format)
-            && Self::is_act_q8_0_format(wv.format)
+            && Self::act_q8_0_ok(wq)
+            && Self::act_q8_0_ok(wk)
+            && Self::act_q8_0_ok(wv)
             && (!(wq.vnni_packed || wk.vnni_packed || wv.vnni_packed)
                 || (wq.out_features.is_multiple_of(16)
                     && wk.out_features.is_multiple_of(16)
@@ -1569,8 +1591,8 @@ impl QuantizedWeightMatrix {
             && input.len() == in_f
             && out_gate.len() == out_f
             && up_scratch.len() == out_f
-            && Self::is_act_q8_0_format(w_gate.format)
-            && Self::is_act_q8_0_format(w_up.format)
+            && Self::act_q8_0_ok(w_gate)
+            && Self::act_q8_0_ok(w_up)
             && (!(w_gate.vnni_packed || w_up.vnni_packed) || out_f.is_multiple_of(16));
 
         if !can_fuse {
@@ -1658,6 +1680,12 @@ impl QuantizedWeightMatrix {
         }
     }
 
+    /// ActQ8_0 formats, plus Q2_K once packed (x86 VNNI packed Q2_K runs on ActQ8_0).
+    #[inline]
+    fn act_q8_0_ok(w: &Self) -> bool {
+        Self::is_act_q8_0_format(w.format) || (w.format == WeightFormat::Q2K && w.vnni_packed)
+    }
+
     #[inline]
     fn is_act_q8_0_format(fmt: WeightFormat) -> bool {
         matches!(
@@ -1734,6 +1762,9 @@ pub(crate) fn packed_matrix_bytes(
         }
         WeightFormat::Q8_0 if in_features.is_multiple_of(32) => {
             Some(groups * (in_features / 32) * 544)
+        }
+        WeightFormat::Q2K if in_features.is_multiple_of(256) && !cfg!(target_arch = "aarch64") => {
+            Some(groups * (in_features / 256) * 1344)
         }
         WeightFormat::Q3K if in_features.is_multiple_of(256) => {
             Some(groups * (in_features / 256) * 1824)
@@ -1851,6 +1882,9 @@ fn matvec_weight_chunk_q8_0(
         WeightFormat::Q3K if vnni_packed => {
             dispatcher.dispatch_matvec_q3_k_q8_0_vnni_packed(w_chunk, qx, out)
         }
+        WeightFormat::Q2K if vnni_packed => {
+            dispatcher.dispatch_matvec_q2_k_q8_0_vnni_packed(w_chunk, qx, out)
+        }
         WeightFormat::Q6K if vnni_packed => {
             dispatcher.dispatch_matvec_q6_k_q8_0_vnni_packed(w_chunk, qx, out)
         }
@@ -1896,6 +1930,8 @@ fn matmul_weight_chunk_q8_0(
             .dispatch_matmul_q5_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q3K if vnni_packed => dispatcher
             .dispatch_matmul_q3_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
+        WeightFormat::Q2K if vnni_packed => dispatcher
+            .dispatch_matmul_q2_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q6K if vnni_packed => dispatcher
             .dispatch_matmul_q6_k_q8_0_vnni_packed(w_chunk, qx, out, seq_len, out_rows, in_cols),
         WeightFormat::Q4_0 => {
@@ -2817,6 +2853,42 @@ fn repack_q5_k_range(
 }
 
 /// Repacks `rg_lo..rg_hi` 16-row groups of Q3_K super-blocks into the packed layout.
+/// Rust fallback for `jxvgpu_repack_vnni_q2_k` (same layout).
+fn repack_q2_k_range(
+    src: &[u8],
+    dst: &mut [u8],
+    row_bytes: usize,
+    superblocks_per_row: usize,
+    rg_lo: usize,
+    rg_hi: usize,
+) {
+    for rg in rg_lo..rg_hi {
+        let row_base = rg * 16 * row_bytes;
+        let group_dst = (rg - rg_lo) * superblocks_per_row * 1344;
+        for sb in 0..superblocks_per_row {
+            let out = &mut dst[group_dst + sb * 1344..group_dst + (sb + 1) * 1344];
+            for lane in 0..16usize {
+                let r = PACKED_LANE_ROW[lane];
+                let rp = &src[row_base + r * row_bytes + sb * 84..][..84];
+                out[1280 + lane * 2..1280 + lane * 2 + 2].copy_from_slice(&rp[80..82]);
+                out[1312 + lane * 2..1312 + lane * 2 + 2].copy_from_slice(&rp[82..84]);
+                for s in 0..16usize {
+                    out[1024 + s * 16 + lane] = rp[s];
+                }
+                for nh in 0..2usize {
+                    for bhalf in 0..2usize {
+                        for c in 0..4usize {
+                            let o = nh * 512 + bhalf * 256 + c * 64 + lane * 4;
+                            let i = 16 + nh * 32 + bhalf * 16 + c * 4;
+                            out[o..o + 4].copy_from_slice(&rp[i..i + 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn repack_q3_k_range(
     src: &[u8],
     dst: &mut [u8],
@@ -2910,6 +2982,33 @@ fn dequantize_row_vnni_packed(
     let r = row_idx % 16;
     let lane = PACKED_LANE_ROW[r];
     match fmt {
+        WeightFormat::Q2K => {
+            let sbpr = in_features / 256;
+            for sb in 0..sbpr {
+                let blk = &raw[(rg * sbpr + sb) * 1344..(rg * sbpr + sb + 1) * 1344];
+                let d = f16_to_f32(u16::from_le_bytes([
+                    blk[1280 + lane * 2],
+                    blk[1280 + lane * 2 + 1],
+                ]));
+                let dmin = f16_to_f32(u16::from_le_bytes([
+                    blk[1312 + lane * 2],
+                    blk[1312 + lane * 2 + 1],
+                ]));
+                for s in 0..16usize {
+                    let nh = s / 8;
+                    let j = (s % 8) / 2;
+                    let bhalf = s & 1;
+                    let sm = blk[1024 + s * 16 + lane];
+                    let dl = d * (sm & 0x0F) as f32;
+                    let ml = dmin * (sm >> 4) as f32;
+                    for w in 0..16usize {
+                        let qb = blk[nh * 512 + bhalf * 256 + (w / 4) * 64 + lane * 4 + w % 4];
+                        let q = (qb >> (2 * j)) & 3;
+                        dst[sb * 256 + s * 16 + w] = dl * q as f32 - ml;
+                    }
+                }
+            }
+        }
         WeightFormat::Q3K if cfg!(target_arch = "aarch64") => {
             let sbpr = in_features / 256;
             let (g, rr) = (r / 4, r % 4);
@@ -4063,6 +4162,20 @@ mod tests {
                 q3k.extend_from_slice(&f32_to_f16(0.004 + 0.0005 * (r % 4) as f32).to_le_bytes());
             }
         }
+        let mut q2k = Vec::with_capacity(out_f * sbpr * 84);
+        for r in 0..out_f {
+            for b in 0..sbpr {
+                let seed = r * 79 + b * 37;
+                for j in 0..16 {
+                    q2k.push(((seed + j * 47 + 5) % 256) as u8);
+                }
+                for i in 0..64 {
+                    q2k.push(((seed + i * 31 + 13) % 256) as u8);
+                }
+                q2k.extend_from_slice(&f32_to_f16(0.004 + 0.0005 * (r % 4) as f32).to_le_bytes());
+                q2k.extend_from_slice(&f32_to_f16(0.002 + 0.0005 * (r % 3) as f32).to_le_bytes());
+            }
+        }
         let mut q4k = Vec::with_capacity(out_f * sbpr * 144);
         for r in 0..out_f {
             for b in 0..sbpr {
@@ -4091,6 +4204,7 @@ mod tests {
             (WeightFormat::Q5K, mk(WeightFormat::Q5K, q5k, sbpr * 176)),
             (WeightFormat::Q3K, mk(WeightFormat::Q3K, q3k, sbpr * 110)),
             (WeightFormat::Q6K, mk(WeightFormat::Q6K, q6, sbpr * 210)),
+            (WeightFormat::Q2K, mk(WeightFormat::Q2K, q2k, sbpr * 84)),
         ];
         for (fmt, plain) in cases {
             let packed = plain.clone().into_vnni_packed();
