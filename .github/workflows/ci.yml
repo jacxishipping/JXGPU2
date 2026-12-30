@@ -125,6 +125,8 @@ jobs:
       Q4KM_SHA256: 9fecc3b3cd76bba89d504f29b616eedf7da85b96540e490ca5824d3f7d2776a0
       Q5KM_URL: https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q5_K_M.gguf
       Q5KM_SHA256: aa54a5fb99ace5b964859cf072346631b2da6109715a805d07161d157c66ce7f
+      Q2K_URL: https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q2_K.gguf
+      Q2K_SHA256: 030a469a63576d59f601ef5608846b7718eaa884dd820e9aa7493efec1788afa
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -200,7 +202,8 @@ jobs:
           path: |
             /tmp/models/tinyllama-q4_k_m.gguf
             /tmp/models/tinyllama-q5_k_m.gguf
-          key: ${{ runner.os }}-${{ runner.arch }}-tinyllama-kquants-${{ env.Q4KM_SHA256 }}-${{ env.Q5KM_SHA256 }}
+            /tmp/models/tinyllama-q2_k.gguf
+          key: ${{ runner.os }}-${{ runner.arch }}-tinyllama-kquants-${{ env.Q4KM_SHA256 }}-${{ env.Q5KM_SHA256 }}-${{ env.Q2K_SHA256 }}
 
       - name: Download pinned TinyLlama K-quant test models
         run: |
@@ -217,6 +220,7 @@ jobs:
           }
           fetch /tmp/models/tinyllama-q4_k_m.gguf "${Q4KM_URL}" "${Q4KM_SHA256}"
           fetch /tmp/models/tinyllama-q5_k_m.gguf "${Q5KM_URL}" "${Q5KM_SHA256}"
+          fetch /tmp/models/tinyllama-q2_k.gguf "${Q2K_URL}" "${Q2K_SHA256}"
 
       - name: Fetch pinned llama.cpp ARM64 reference (optional)
         id: llama
@@ -248,6 +252,7 @@ jobs:
               --model /tmp/models/tinyllama-q4_0.gguf \
               --model /tmp/models/tinyllama-q4_k_m.gguf \
               --model /tmp/models/tinyllama-q5_k_m.gguf \
+              --model /tmp/models/tinyllama-q2_k.gguf \
               --llama-completion "${{ steps.llama.outputs.path }}" \
               --baseline benchmarks/baselines.json \
               --out-json benchmark-guard-arm64.json \
@@ -258,6 +263,7 @@ jobs:
               --model /tmp/models/tinyllama-q4_0.gguf \
               --model /tmp/models/tinyllama-q4_k_m.gguf \
               --model /tmp/models/tinyllama-q5_k_m.gguf \
+              --model /tmp/models/tinyllama-q2_k.gguf \
               --baseline benchmarks/baselines.json \
               --out-json benchmark-guard-arm64.json \
               --out-md benchmark-guard-arm64.md
@@ -336,6 +342,8 @@ jobs:
       LLAMA_SHA256: 019514439e3397a7c83686c3529132bfe75787e6fd9893214a1416b84763f045
       MODEL_URL: https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q4_0.gguf
       MODEL_SHA256: da3087fb14aede55fde6eb81a0e55e886810e43509ec82ecdc7aa5d62a03b556
+      Q2K_URL: https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q2_K.gguf
+      Q2K_SHA256: 030a469a63576d59f601ef5608846b7718eaa884dd820e9aa7493efec1788afa
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -374,6 +382,23 @@ jobs:
             echo "${MODEL_SHA256}  /tmp/models/tinyllama-q4_0.gguf" | sha256sum -c -
           fi
 
+      - name: Cache TinyLlama Q2_K test model
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: /tmp/models/tinyllama-q2_k.gguf
+          key: ${{ runner.os }}-${{ runner.arch }}-tinyllama-q2_k-${{ env.Q2K_SHA256 }}
+
+      - name: Download pinned TinyLlama Q2_K test model
+        run: |
+          set -euo pipefail
+          p=/tmp/models/tinyllama-q2_k.gguf
+          if [ -f "$p" ] && echo "${Q2K_SHA256}  $p" | sha256sum -c - >/dev/null; then
+            echo "Using cached $p."
+          else
+            curl -fsSL --retry 3 -o "$p" "${Q2K_URL}"
+            echo "${Q2K_SHA256}  $p" | sha256sum -c -
+          fi
+
       - name: Fetch pinned llama.cpp reference (optional)
         id: llama
         run: |
@@ -402,6 +427,7 @@ jobs:
             python3 benchmarks/benchmark_guard.py \
               --jxvgpu target/release/jxvgpu \
               --model /tmp/models/tinyllama-q4_0.gguf \
+              --model /tmp/models/tinyllama-q2_k.gguf \
               --llama-completion "${{ steps.llama.outputs.path }}" \
               --baseline benchmarks/baselines.json \
               --out-json benchmark-guard.json \
@@ -410,6 +436,7 @@ jobs:
             python3 benchmarks/benchmark_guard.py \
               --jxvgpu target/release/jxvgpu \
               --model /tmp/models/tinyllama-q4_0.gguf \
+              --model /tmp/models/tinyllama-q2_k.gguf \
               --baseline benchmarks/baselines.json \
               --out-json benchmark-guard.json \
               --out-md benchmark-guard.md

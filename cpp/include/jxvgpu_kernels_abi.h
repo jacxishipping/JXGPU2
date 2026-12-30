@@ -747,6 +747,12 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q2_k_q8_k_scalar(
 jxvgpu_status_t jxvgpu_kernel_matmul_q2_k_q8_k_scalar(
     const void* w_q2k, const jxvgpu_act_q8_k_block_t* qx, float* out,
     size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+jxvgpu_status_t jxvgpu_kernel_matvec_q2_k_q8_k_avx2(
+    const void* w_q2k, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q2_k_q8_k_avx2(
+    const void* w_q2k, const jxvgpu_act_q8_k_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 jxvgpu_status_t jxvgpu_kernel_matvec_q2_k_q8_k_neon(
     const void* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row);
