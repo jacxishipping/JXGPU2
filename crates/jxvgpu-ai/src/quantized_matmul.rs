@@ -24,6 +24,7 @@ pub enum WeightFormat {
     Q4_1,
     Q5_0,
     Q5_1,
+    Q2K,
     Q3K,
     Q4K,
     Q5K,
@@ -41,6 +42,7 @@ impl WeightFormat {
             GgmlType::Q4_1 => WeightFormat::Q4_1,
             GgmlType::Q5_0 => WeightFormat::Q5_0,
             GgmlType::Q5_1 => WeightFormat::Q5_1,
+            GgmlType::Q2K => WeightFormat::Q2K,
             GgmlType::Q3K => WeightFormat::Q3K,
             GgmlType::Q4K => WeightFormat::Q4K,
             GgmlType::Q5K => WeightFormat::Q5K,
@@ -56,7 +58,11 @@ impl WeightFormat {
             | WeightFormat::Q4_1
             | WeightFormat::Q5_0
             | WeightFormat::Q5_1 => 32,
-            WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K => QK_K,
+            WeightFormat::Q2K
+            | WeightFormat::Q3K
+            | WeightFormat::Q4K
+            | WeightFormat::Q5K
+            | WeightFormat::Q6K => QK_K,
         }
     }
 
@@ -69,6 +75,7 @@ impl WeightFormat {
             WeightFormat::Q4_1 => 20,
             WeightFormat::Q5_0 => 22,
             WeightFormat::Q5_1 => 24,
+            WeightFormat::Q2K => 84,
             WeightFormat::Q3K => 110,
             WeightFormat::Q4K => 144,
             WeightFormat::Q5K => 176,
@@ -88,6 +95,7 @@ impl std::fmt::Display for WeightFormat {
             WeightFormat::Q4_1 => f.write_str("Q4_1"),
             WeightFormat::Q5_0 => f.write_str("Q5_0"),
             WeightFormat::Q5_1 => f.write_str("Q5_1"),
+            WeightFormat::Q2K => f.write_str("Q2_K"),
             WeightFormat::Q3K => f.write_str("Q3_K"),
             WeightFormat::Q4K => f.write_str("Q4_K"),
             WeightFormat::Q5K => f.write_str("Q5_K"),
@@ -394,6 +402,7 @@ impl QuantizedWeightMatrix {
             WeightFormat::Q4_1
             | WeightFormat::Q5_0
             | WeightFormat::Q5_1
+            | WeightFormat::Q2K
             | WeightFormat::Q3K
             | WeightFormat::Q4K
             | WeightFormat::Q5K
@@ -1660,7 +1669,11 @@ impl QuantizedWeightMatrix {
     fn is_k_quant_format(fmt: WeightFormat) -> bool {
         matches!(
             fmt,
-            WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
+            WeightFormat::Q2K
+                | WeightFormat::Q3K
+                | WeightFormat::Q4K
+                | WeightFormat::Q5K
+                | WeightFormat::Q6K
         )
     }
 }
@@ -1745,6 +1758,7 @@ pub(crate) fn format_cache_code(format: WeightFormat) -> u8 {
         WeightFormat::Q5_1 => 10,
         WeightFormat::Q3K => 11,
         WeightFormat::Q5K => 12,
+        WeightFormat::Q2K => 13,
     }
 }
 
@@ -1763,6 +1777,7 @@ pub(crate) fn format_from_cache_code(code: u8) -> Option<WeightFormat> {
         10 => WeightFormat::Q5_1,
         11 => WeightFormat::Q3K,
         12 => WeightFormat::Q5K,
+        13 => WeightFormat::Q2K,
         _ => return None,
     })
 }
@@ -1923,6 +1938,7 @@ fn matvec_weight_chunk_q8_k(
         WeightFormat::Q5K if packed => {
             dispatcher.dispatch_matvec_q5_k_q8_k_neon_packed(w_chunk, qx, out)
         }
+        WeightFormat::Q2K => dispatcher.dispatch_matvec_q2_k_q8_k(w_chunk, qx, out),
         WeightFormat::Q3K => dispatcher.dispatch_matvec_q3_k_q8_k(w_chunk, qx, out),
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_q8_k(w_chunk, qx, out),
         WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_q8_k(w_chunk, qx, out),
@@ -1955,6 +1971,9 @@ fn matmul_weight_chunk_q8_k(
         }
         WeightFormat::Q5K if packed => {
             dispatcher.dispatch_matmul_q5_k_q8_k_neon_packed(w_chunk, qx, out, seq_len, out_rows)
+        }
+        WeightFormat::Q2K => {
+            dispatcher.dispatch_matmul_q2_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
         }
         WeightFormat::Q3K => {
             dispatcher.dispatch_matmul_q3_k_q8_k(w_chunk, qx, out, seq_len, out_rows, in_cols)
@@ -2019,7 +2038,8 @@ fn matvec_weight_chunk(
         WeightFormat::Q4K => dispatcher.dispatch_matvec_q4_k_f32(w_chunk, x, out),
         WeightFormat::Q5K => dispatcher.dispatch_matvec_q5_k_f32(w_chunk, x, out),
         WeightFormat::Q6K => dispatcher.dispatch_matvec_q6_k_f32(w_chunk, x, out),
-        WeightFormat::BF16 => {
+        // Q2_K has only ActQ8_K kernels; this FP32 path (hosts without them) dequantizes rows.
+        WeightFormat::BF16 | WeightFormat::Q2K => {
             for (o, dst) in out.iter_mut().enumerate() {
                 let w_row = &w_chunk[o * row_bytes..(o + 1) * row_bytes];
                 *dst = dot_weight_row(fmt, w_row, x, dispatcher)?;
@@ -2080,6 +2100,11 @@ fn dot_weight_row(
             let mut single = [0.0f32; 1];
             dispatcher.dispatch_matvec_q5_1_f32(w_row, x, &mut single)?;
             Ok(single[0])
+        }
+        WeightFormat::Q2K => {
+            let mut deq = vec![0.0f32; x.len()];
+            dequantize_row_bytes(fmt, w_row, &mut deq);
+            Ok(deq.iter().zip(x).map(|(a, b)| a * b).sum())
         }
         WeightFormat::Q3K => {
             let mut single = [0.0f32; 1];
@@ -3264,6 +3289,11 @@ pub(crate) fn dequantize_row_bytes(fmt: WeightFormat, row: &[u8], dst: &mut [f32
                 }
             }
         }
+        WeightFormat::Q2K => {
+            for (b, blk) in row.chunks_exact(84).enumerate() {
+                dequantize_block_q2_k(blk, &mut dst[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
         WeightFormat::Q3K => {
             for (b, blk) in row.chunks_exact(110).enumerate() {
                 dequantize_block_q3_k(blk, &mut dst[b * QK_K..(b + 1) * QK_K]);
@@ -3288,6 +3318,28 @@ pub(crate) fn dequantize_row_bytes(fmt: WeightFormat, row: &[u8], dst: &mut [f32
 }
 
 /// Standard GGML `block_q3_K` (110 bytes -> 256 weights) dequantization matching `llama.cpp`.
+/// GGML Q2_K block (84 bytes): `scales[16]` (low nibble scale, high nibble min per 16 weights),
+/// `qs[64]` (2-bit), f16 `d`, f16 `dmin`. Element `128n + 32j + 16h + l` is
+/// `(qs[32n + 16h + l] >> 2j) & 3` in sub-block `8n + 2j + h`.
+fn dequantize_block_q2_k(blk: &[u8], dst: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+    for n in 0..2usize {
+        for j in 0..4usize {
+            for h in 0..2usize {
+                let sb = 8 * n + 2 * j + h;
+                let sc = blk[sb];
+                let dl = d * (sc & 0x0F) as f32;
+                let ml = dmin * (sc >> 4) as f32;
+                for l in 0..16usize {
+                    let q = (blk[16 + 32 * n + 16 * h + l] >> (2 * j)) & 3;
+                    dst[128 * n + 32 * j + 16 * h + l] = dl * q as f32 - ml;
+                }
+            }
+        }
+    }
+}
+
 fn dequantize_block_q3_k(blk: &[u8], dst: &mut [f32]) {
     let hmask = &blk[0..32];
     let qs = &blk[32..96];
@@ -3695,6 +3747,65 @@ mod tests {
             "Q5_K ActQ8_0 ({}) diverged from FP32 ({expected})",
             out_q8[0]
         );
+    }
+
+    #[test]
+    fn q2_k_linear_forward_matches_dequantized_reference() {
+        let host = jxvgpu_core::detect_cpu_capabilities().expect("host");
+        let disp = SimdDispatcher::new(&host, None, 2);
+        let executor = ParallelExecutor::new(jxvgpu_scheduler::SchedulerConfig::for_workers(
+            2,
+            jxvgpu_scheduler::SchedulingPolicy::Balanced,
+        ));
+        let (out_f, in_f) = (20usize, 512usize);
+        let sbpr = in_f / QK_K;
+        let mut raw = Vec::with_capacity(out_f * sbpr * 84);
+        for r in 0..out_f {
+            for b in 0..sbpr {
+                for i in 0..80usize {
+                    raw.push(((r * 131 + b * 71 + i * 29 + 7) % 256) as u8);
+                }
+                raw.extend_from_slice(
+                    &f32_to_f16(0.02 + 0.002 * ((r + b) % 5) as f32).to_le_bytes(),
+                );
+                raw.extend_from_slice(
+                    &f32_to_f16(0.01 + 0.001 * ((r + 3 * b) % 7) as f32).to_le_bytes(),
+                );
+            }
+        }
+        let w = QuantizedWeightMatrix {
+            out_features: out_f,
+            in_features: in_f,
+            format: WeightFormat::Q2K,
+            row_bytes: sbpr * 84,
+            bytes: WeightBytes::Owned(Arc::new(raw)),
+            vnni_packed: false,
+            _mem_guard: None,
+        };
+        let mut rows = vec![vec![0.0f32; in_f]; out_f];
+        for (r, row) in rows.iter_mut().enumerate() {
+            w.dequantize_row_to_f32(r, row).expect("q2_k row");
+        }
+        for seq in [1usize, 3, 4, 5, 8] {
+            let x: Vec<f32> = (0..seq * in_f)
+                .map(|i| ((i * 13 % 97) as f32 - 48.0) * 0.01)
+                .collect();
+            let mut got = vec![0.0f32; seq * out_f];
+            w.linear_forward(&x, seq, &mut got, &disp, Some(&executor))
+                .expect("q2_k linear_forward");
+            for s in 0..seq {
+                for (r, row) in rows.iter().enumerate() {
+                    let xs = &x[s * in_f..(s + 1) * in_f];
+                    let want: f32 = row.iter().zip(xs).map(|(a, b)| a * b).sum();
+                    let scale: f32 = row.iter().zip(xs).map(|(a, b)| (a * b).abs()).sum();
+                    let g = got[s * out_f + r];
+                    assert!(
+                        (g - want).abs() <= 0.02 * scale + 1e-4,
+                        "seq {seq} s {s} row {r}: got {g}, want {want}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

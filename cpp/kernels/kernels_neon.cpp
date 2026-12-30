@@ -1988,6 +1988,15 @@ struct RawBlockQ3_K {
 };
 #pragma pack(pop)
 static_assert(sizeof(RawBlockQ3_K) == 110, "RawBlockQ3_K must be 110 bytes");
+#pragma pack(push, 1)
+struct RawBlockQ2_K {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    uint16_t d_f16;
+    uint16_t dmin_f16;
+};
+#pragma pack(pop)
+static_assert(sizeof(RawBlockQ2_K) == 84, "RawBlockQ2_K must be 84 bytes");
 
 inline void unpack_q3_k_scales_neon(const uint8_t scales[12], int8_t out_sc[16]) noexcept {
     uint32_t aux[4];
@@ -2245,6 +2254,8 @@ inline int32_t bsums_dot_mins(const int16_t bsums[16], const uint8_t mn[8]) noex
 }
 
 struct Q4K {
+    static constexpr bool kMin16 = false;
+    static inline int32_t min_dot16(const RawBlockQ2_K*, const int16_t*) noexcept { return 0; }
     using Blk = RawBlockQ4_K;
     static constexpr bool kHasMin = true;
     static constexpr bool kSplit = false;
@@ -2276,6 +2287,8 @@ struct Q4K {
 };
 
 struct Q5K {
+    static constexpr bool kMin16 = false;
+    static inline int32_t min_dot16(const RawBlockQ2_K*, const int16_t*) noexcept { return 0; }
     using Blk = RawBlockQ5_K;
     static constexpr bool kHasMin = true;
     static constexpr bool kSplit = false;
@@ -2311,6 +2324,8 @@ struct Q5K {
 };
 
 struct Q6K {
+    static constexpr bool kMin16 = false;
+    static inline int32_t min_dot16(const RawBlockQ2_K*, const int16_t*) noexcept { return 0; }
     using Blk = RawBlockQ6_K;
     static constexpr bool kHasMin = false;
     static constexpr bool kSplit = true;
@@ -2351,6 +2366,8 @@ struct Q6K {
 };
 
 struct Q3K {
+    static constexpr bool kMin16 = false;
+    static inline int32_t min_dot16(const RawBlockQ2_K*, const int16_t*) noexcept { return 0; }
     using Blk = RawBlockQ3_K;
     static constexpr bool kHasMin = false;
     static constexpr bool kSplit = true;
@@ -2387,6 +2404,44 @@ struct Q3K {
         const uint8x16_t lo1 = two_bits(vld1q_u8(b.qs + nh * 32 + 16), grp);
         q0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo0, vandq_u8(vtstq_u8(vld1q_u8(b.hmask), mv), four))), vdupq_n_s8(4));
         q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo1, vandq_u8(vtstq_u8(vld1q_u8(b.hmask + 16), mv), four))), vdupq_n_s8(4));
+    }
+};
+
+/* Q2_K: pair k = 4n + j (n = 128-weight chunk, j = 2-bit plane) covers sub-blocks 2k (qs[32n..+16])
+ * and 2k + 1 (qs[32n+16..+32]); 4-bit scales and mins are per 16-weight sub-block. */
+struct Q2K {
+    using Blk = RawBlockQ2_K;
+    static constexpr bool kHasMin = true;
+    static constexpr bool kSplit = true;
+    static constexpr bool kMin16 = true;
+    static inline void iscales(const Blk& b, int32_t sc[16], uint8_t*) noexcept {
+        for (size_t i = 0; i < 16; ++i) sc[i] = b.scales[i] & 0x0F;
+    }
+    static inline void iscales_v(const Blk& b, int32x4_t scv[4], uint8x8_t&) noexcept {
+        const uint8x16_t v = vandq_u8(vld1q_u8(b.scales), vdupq_n_u8(0x0F));
+        const uint16x8_t lo = vmovl_u8(vget_low_u8(v)), hi = vmovl_high_u8(v);
+        scv[0] = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(lo)));
+        scv[1] = vreinterpretq_s32_u32(vmovl_high_u16(lo));
+        scv[2] = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(hi)));
+        scv[3] = vreinterpretq_s32_u32(vmovl_high_u16(hi));
+    }
+    static inline int32_t min_dot16(const Blk* b, const int16_t* bsums) noexcept {
+        const uint8x16_t m = vshrq_n_u8(vld1q_u8(b->scales), 4);
+        const int16x8_t m0 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(m)));
+        const int16x8_t m1 = vreinterpretq_s16_u16(vmovl_high_u8(m));
+        const int16x8_t b0 = vld1q_s16(bsums), b1 = vld1q_s16(bsums + 8);
+        int32x4_t acc = vmull_s16(vget_low_s16(m0), vget_low_s16(b0));
+        acc = vmlal_high_s16(acc, m0, b0);
+        acc = vmlal_s16(acc, vget_low_s16(m1), vget_low_s16(b1));
+        acc = vmlal_high_s16(acc, m1, b1);
+        return vaddvq_s32(acc);
+    }
+    static inline float d(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.d_f16); }
+    static inline float dmin(const Blk& b) noexcept { return f16_bits_to_f32_neon(b.dmin_f16); }
+    static inline void decode(const Blk& b, size_t k, int8x16_t& q0, int8x16_t& q1) noexcept {
+        const size_t n = k / 4, j = k % 4;
+        q0 = vreinterpretq_s8_u8(Q3K::two_bits(vld1q_u8(b.qs + n * 32), j));
+        q1 = vreinterpretq_s8_u8(Q3K::two_bits(vld1q_u8(b.qs + n * 32 + 16), j));
     }
 };
 
@@ -2447,7 +2502,8 @@ ATTR inline void NAME(const typename T::Blk* const* rows, const jxvgpu_act_q8_k_
             for (size_t s = 0; s < S; ++s) {                                                       \
                 const float dy = xs[s][b].d;                                                       \
                 float v = dw * dy * static_cast<float>(vaddvq_s32(iacc[r][s]));                    \
-                if (T::kHasMin) v -= mw * dy * static_cast<float>(bsums_dot_mins_v(xs[s][b].bsums, mn[r])); \
+                if constexpr (T::kMin16) v -= mw * dy * static_cast<float>(T::min_dot16(&rows[r][b], xs[s][b].bsums)); \
+                else if (T::kHasMin) v -= mw * dy * static_cast<float>(bsums_dot_mins_v(xs[s][b].bsums, mn[r])); \
                 facc[r][s] += v;                                                                   \
             }                                                                                      \
         }                                                                                          \
@@ -2582,11 +2638,16 @@ JXVGPU_NEON_I8MM_FN inline void tile_i8mm_4x4(const typename T::Blk* const* rows
                 if (T::kHasMin) {
                     const int16_t* b0 = xs[2 * sp][b].bsums;
                     const int16_t* b1 = xs[2 * sp + 1][b].bsums;
-                    const float mv[4] = {
-                        m0 * y0 * static_cast<float>(bsums_dot_mins(b0, mn[0])),
-                        m0 * y1 * static_cast<float>(bsums_dot_mins(b1, mn[0])),
-                        m1 * y0 * static_cast<float>(bsums_dot_mins(b0, mn[1])),
-                        m1 * y1 * static_cast<float>(bsums_dot_mins(b1, mn[1]))};
+                    int32_t md[4];
+                    if constexpr (T::kMin16) {
+                        md[0] = T::min_dot16(&r0b, b0); md[1] = T::min_dot16(&r0b, b1);
+                        md[2] = T::min_dot16(&r1b, b0); md[3] = T::min_dot16(&r1b, b1);
+                    } else {
+                        md[0] = bsums_dot_mins(b0, mn[0]); md[1] = bsums_dot_mins(b1, mn[0]);
+                        md[2] = bsums_dot_mins(b0, mn[1]); md[3] = bsums_dot_mins(b1, mn[1]);
+                    }
+                    const float mv[4] = {m0 * y0 * static_cast<float>(md[0]), m0 * y1 * static_cast<float>(md[1]),
+                                         m1 * y0 * static_cast<float>(md[2]), m1 * y1 * static_cast<float>(md[3])};
                     facc[rp][sp] = vsubq_f32(facc[rp][sp], vld1q_f32(mv));
                 }
             }
@@ -2738,6 +2799,7 @@ JXVGPU_Q8K_NEON_ENTRIES(q4_k, Q4K)
 JXVGPU_Q8K_NEON_ENTRIES(q5_k, Q5K)
 JXVGPU_Q8K_NEON_ENTRIES(q6_k, Q6K)
 JXVGPU_Q8K_NEON_ENTRIES(q3_k, Q3K)
+JXVGPU_Q8K_NEON_ENTRIES(q2_k, Q2K)
 
 } // extern "C"
 
