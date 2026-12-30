@@ -70,6 +70,19 @@ inline __m512i unpack_q4_chunk(const uint8_t* chunk) noexcept {
     return _mm512_inserti64x4(_mm512_castsi256_si512(u0), u1, 1);
 }
 
+/* unpack_q4_chunk with its 128-bit lanes 1 and 2 swapped, in 3 ops (zero-extend load, shift,
+ * ternlog) instead of 7: word i holds byte i's low nibble in its low byte and its high nibble in
+ * its high byte. Dot products against a broadcast activation come out with dword lanes 4..7 and
+ * 8..11 swapped; swap_lanes_12 undoes that once per accumulated sum. */
+inline __m512i unpack_q4_chunk_x(const uint8_t* chunk) noexcept {
+    const __m512i w = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(chunk)));
+    return _mm512_ternarylogic_epi32(w, _mm512_slli_epi16(w, 4), _mm512_set1_epi16(0x0F0F), 0xA8);
+}
+
+inline __m512i swap_lanes_12(__m512i v) noexcept {
+    return _mm512_shuffle_i64x2(v, v, 0xD8);
+}
+
 inline __m512i act_chunk(const jxvgpu_act_q8_0_block_t* block, int c) noexcept {
     return _mm512_set1_epi32(*reinterpret_cast<const int32_t*>(block->qs + c * 4));
 }
@@ -577,15 +590,15 @@ inline void gemv_q4_k_impl(
                 // Interleave the two sub-blocks' chunk loops for four independent dpbusd chains.
                 for (int c = 0; c < 4; ++c) {
                     d00 = _mm512_dpbusd_epi32(
-                        d00, unpack_q4_chunk(blk + (s * 8 + c) * 32), act_chunk(a0, c));
+                        d00, unpack_q4_chunk_x(blk + (s * 8 + c) * 32), act_chunk(a0, c));
                     d10 = _mm512_dpbusd_epi32(
-                        d10, unpack_q4_chunk(blk + ((s + 1) * 8 + c) * 32), act_chunk(a1, c));
+                        d10, unpack_q4_chunk_x(blk + ((s + 1) * 8 + c) * 32), act_chunk(a1, c));
                 }
                 for (int c = 4; c < 8; ++c) {
                     d01 = _mm512_dpbusd_epi32(
-                        d01, unpack_q4_chunk(blk + (s * 8 + c) * 32), act_chunk(a0, c));
+                        d01, unpack_q4_chunk_x(blk + (s * 8 + c) * 32), act_chunk(a0, c));
                     d11 = _mm512_dpbusd_epi32(
-                        d11, unpack_q4_chunk(blk + ((s + 1) * 8 + c) * 32), act_chunk(a1, c));
+                        d11, unpack_q4_chunk_x(blk + ((s + 1) * 8 + c) * 32), act_chunk(a1, c));
                 }
                 const __m512 sc0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(
                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2112 + s * 16))));
@@ -600,13 +613,13 @@ inline void gemv_q4_k_impl(
                 const float sx0 = dx0 * static_cast<float>(block_sum(a0));
                 const float sx1 = dx1 * static_cast<float>(block_sum(a1));
                 acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(_mm512_add_epi32(d00, d01)),
+                    _mm512_cvtepi32_ps(swap_lanes_12(_mm512_add_epi32(d00, d01))),
                     _mm512_mul_ps(_mm512_mul_ps(dvec, sc0), _mm512_set1_ps(dx0)),
                     acc);
                 acc = _mm512_sub_ps(
                     acc, _mm512_mul_ps(_mm512_mul_ps(dminvec, mn0), _mm512_set1_ps(sx0)));
                 acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(_mm512_add_epi32(d10, d11)),
+                    _mm512_cvtepi32_ps(swap_lanes_12(_mm512_add_epi32(d10, d11))),
                     _mm512_mul_ps(_mm512_mul_ps(dvec, sc1), _mm512_set1_ps(dx1)),
                     acc);
                 acc = _mm512_sub_ps(
