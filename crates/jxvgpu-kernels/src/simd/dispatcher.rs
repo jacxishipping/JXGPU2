@@ -1381,6 +1381,37 @@ impl SimdDispatcher {
         }
     }
 
+    /// GGML Q2_K x ActQ8_K GEMV (NEON SDOT/i8mm; scalar elsewhere for now).
+    pub fn dispatch_matvec_q2_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if self.selected_isa == SimdTier::Neon {
+            CppKernelBridge::matvec_q2_k_q8_k_neon(w, qx, out)
+        } else {
+            CppKernelBridge::matvec_q2_k_q8_k_scalar(w, qx, out)
+        }
+    }
+
+    /// GGML Q2_K x ActQ8_K batched GEMM.
+    pub fn dispatch_matmul_q2_k_q8_k(
+        &self,
+        w: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        _in_cols: usize,
+    ) -> JxResult<()> {
+        if self.selected_isa == SimdTier::Neon {
+            CppKernelBridge::matmul_q2_k_q8_k_neon(w, qx, out, seq_len, out_rows, out_rows)
+        } else {
+            CppKernelBridge::matmul_q2_k_q8_k_scalar(w, qx, out, seq_len, out_rows, out_rows)
+        }
+    }
+
     pub fn dispatch_matvec_q3_k_q8_k(
         &self,
         w: &[u8],

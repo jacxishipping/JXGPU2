@@ -17,6 +17,7 @@ pub enum GgmlType {
     Q5_0 = 6,
     Q5_1 = 7,
     Q8_0 = 8,
+    Q2K = 10,
     Q3K = 11,
     Q4K = 12,
     Q5K = 13,
@@ -34,13 +35,14 @@ impl GgmlType {
             6 => Ok(GgmlType::Q5_0),
             7 => Ok(GgmlType::Q5_1),
             8 => Ok(GgmlType::Q8_0),
+            10 => Ok(GgmlType::Q2K),
             11 => Ok(GgmlType::Q3K),
             12 => Ok(GgmlType::Q4K),
             13 => Ok(GgmlType::Q5K),
             14 => Ok(GgmlType::Q6K),
             30 => Ok(GgmlType::BF16),
             other => Err(JxError::Unsupported(format!(
-                "GGML tensor type id {other} is not yet validated in JX-VGPU (supported: F32=0, F16=1, Q4_0=2, Q4_1=3, Q5_0=6, Q5_1=7, Q8_0=8, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14, BF16=30)"
+                "GGML tensor type id {other} is not yet validated in JX-VGPU (supported: F32=0, F16=1, Q4_0=2, Q4_1=3, Q5_0=6, Q5_1=7, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14, BF16=30)"
             ))),
         }
     }
@@ -51,7 +53,7 @@ impl GgmlType {
             GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0 => {
                 32
             }
-            GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
+            GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
         }
     }
 
@@ -64,6 +66,7 @@ impl GgmlType {
             GgmlType::Q5_0 => 22, // 2B f16 scale + 4B qh + 16B nibbles
             GgmlType::Q5_1 => 24, // 2B f16 scale + 2B f16 min + 4B qh + 16B nibbles
             GgmlType::Q8_0 => 34, // 2B f16 scale + 32B int8
+            GgmlType::Q2K => 84,  // 16B scales/mins + 64B qs + 2B f16 d + 2B f16 dmin
             GgmlType::Q3K => 110, // 32B hmask + 64B qs + 12B scales + 2B f16 d
             GgmlType::Q4K => 144, // 2B d + 2B dmin + 12B scales + 128B qs
             GgmlType::Q5K => 176, // 2B d + 2B dmin + 12B scales + 32B qh + 128B qs
