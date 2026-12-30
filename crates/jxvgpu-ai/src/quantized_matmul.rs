@@ -478,6 +478,11 @@ impl QuantizedWeightMatrix {
         if self.vnni_packed || !self.out_features.is_multiple_of(16) {
             return self;
         }
+        // On x86 the packed Q6_K x ActQ8_0 GEMV measured ~2x slower than the unpacked
+        // Q6_K x ActQ8_K kernels (AVX-512 runner, TinyLlama shapes), so Q6_K stays unpacked.
+        if cfg!(target_arch = "x86_64") && self.format == WeightFormat::Q6K {
+            return self;
+        }
         if matches!(
             self.format,
             WeightFormat::Q3K | WeightFormat::Q4K | WeightFormat::Q5K | WeightFormat::Q6K
