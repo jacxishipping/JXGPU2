@@ -2932,6 +2932,214 @@ JXVGPU_NEON_I8MM_FN inline void gemm_i8mm(const uint8_t* w, const jxvgpu_act_q8_
 } // namespace jxvgpu_neon_q40p
 #endif
 
+/* ---- Q5_0 x ActQ8_0 on the AArch64 packed layout ----
+ * Same 352-byte container as the x86 packed Q5_0 layout. Each column holds four 88-byte 4-row
+ * sub-groups laid out like packed Q4_0 (f16 scales stored as 2d, then V0..V3 of plain nibbles)
+ * plus H at [72..88): bit t of byte j is 1 - (high bit) for target t, lane j, where targets are
+ * V0 low, V0 high, V1 low, ..., V3 high nibbles. Decoding gives 8 * (q - 16) per byte; the 1/8
+ * is the stored 2d times the shared 1/16 activation scale. */
+#if JXVGPU_HAS_ARM_NEON_TU && JXVGPU_NEON_HAS_DOTPROD_VARIANT
+namespace jxvgpu_neon_q50p {
+
+constexpr size_t kGroupRows = 16;
+constexpr size_t kColBytes = 352;
+constexpr size_t kSubBytes = 88;
+
+/* Lane = 8 * (q - 16) for a 5-bit weight q = n + 16h: bits 3..6 carry the nibble n and bit 7 the
+ * stored bit s = 1 - h, so the signed byte is 8n - 128s. `hb` holds s at bit 7 and zeros in bits
+ * 0..2; the 0x78 select keeps the nibble from the shifted data. */
+inline int8x16_t q5lo(int8x16_t v, uint8x16_t hb) noexcept {
+    return vreinterpretq_s8_u8(vbslq_u8(vdupq_n_u8(0x78), vshlq_n_u8(vreinterpretq_u8_s8(v), 3), hb));
+}
+inline int8x16_t q5hi(int8x16_t v, uint8x16_t hb) noexcept {
+    return vreinterpretq_s8_u8(vbslq_u8(vdupq_n_u8(0x78), vshrq_n_u8(vreinterpretq_u8_s8(v), 1), hb));
+}
+/* Bit t of H byte j is the stored bit of target t lane j (t = 2 * Vi + {0: low, 1: high nibble}). */
+struct HighBits {
+    uint8x16_t t[8];
+    explicit HighBits(const uint8_t* p) noexcept {
+        const uint8x16_t h = vld1q_u8(p);
+        const uint8x16_t hc = vandq_u8(h, vdupq_n_u8(0xF8));
+        t[0] = vshlq_n_u8(h, 7); t[1] = vshlq_n_u8(h, 6); t[2] = vshlq_n_u8(h, 5);
+        t[3] = vshlq_n_u8(h, 4); t[4] = vshlq_n_u8(h, 3); t[5] = vshlq_n_u8(hc, 2);
+        t[6] = vshlq_n_u8(hc, 1); t[7] = hc;
+    }
+};
+inline int8x16_t dup_lo64(int8x16_t v) noexcept {
+    return vreinterpretq_s8_s64(vdupq_laneq_s64(vreinterpretq_s64_s8(v), 0));
+}
+inline int8x16_t dup_hi64(int8x16_t v) noexcept {
+    return vreinterpretq_s8_s64(vdupq_laneq_s64(vreinterpretq_s64_s8(v), 1));
+}
+
+/* GEMV: one token against one 16-row group. */
+JXVGPU_NEON_DOTPROD_FN inline void group_gemv(const uint8_t* grp, const jxvgpu_act_q8_0_block_t* x, size_t bpr,
+                                              float* out) noexcept {
+    float32x4_t acc[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t* col = grp + b * kColBytes;
+        const int8x16_t xl = vld1q_s8(x[b].qs), xh = vld1q_s8(x[b].qs + 16);
+        const int8x16_t x00 = dup_lo64(xl), x08 = dup_hi64(xl), x16 = dup_lo64(xh), x24 = dup_hi64(xh);
+        const float dx = x[b].d * 0.0625f;
+        for (size_t g = 0; g < 4; ++g) {
+            const uint8_t* sub = col + g * kSubBytes;
+            const float32x4_t dw = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(sub))));
+            const int8x16_t v0 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 8));
+            const int8x16_t v1 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 24));
+            const int8x16_t v2 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 40));
+            const int8x16_t v3 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 56));
+            const HighBits hb(sub + 72);
+            int32x4_t a01 = vdotq_s32(vdupq_n_s32(0), q5lo(v0, hb.t[0]), x00);
+            int32x4_t a23 = vdotq_s32(vdupq_n_s32(0), q5lo(v1, hb.t[2]), x00);
+            a01 = vdotq_s32(a01, q5hi(v0, hb.t[1]), x16);
+            a23 = vdotq_s32(a23, q5hi(v1, hb.t[3]), x16);
+            a01 = vdotq_s32(a01, q5lo(v2, hb.t[4]), x08);
+            a23 = vdotq_s32(a23, q5lo(v3, hb.t[6]), x08);
+            a01 = vdotq_s32(a01, q5hi(v2, hb.t[5]), x24);
+            a23 = vdotq_s32(a23, q5hi(v3, hb.t[7]), x24);
+            acc[g] = vfmaq_f32(acc[g], vcvtq_f32_s32(vpaddq_s32(a01, a23)), vmulq_n_f32(dw, dx));
+        }
+    }
+    for (size_t g = 0; g < 4; ++g) vst1q_f32(out + 4 * g, acc[g]);
+}
+
+JXVGPU_NEON_DOTPROD_FN inline void gemv_tokens(const uint8_t* w, const jxvgpu_act_q8_0_block_t* qx, float* out,
+                                               size_t seq_len, size_t groups, size_t bpr, size_t out_stride) noexcept {
+    for (size_t s = 0; s < seq_len; ++s)
+        for (size_t rg = 0; rg < groups; ++rg)
+            group_gemv(w + rg * bpr * kColBytes, qx + s * bpr, bpr, out + s * out_stride + rg * kGroupRows);
+}
+
+#if JXVGPU_NEON_HAS_I8MM_VARIANT
+/* Activations of 4 tokens for one 32-weight block, as SMMLA B operands:
+ * b[pair][c] = {x_s(2pair)[8c..8c+8], x_s(2pair+1)[8c..8c+8]}, c = 0..3 (k0, k8, k16, k24). */
+struct ActPairs4 {
+    int8x16_t b[2][4];
+    float32x4_t dx[2]; /* {dx(2p), dx(2p+1), dx(2p), dx(2p+1)} / 16 */
+};
+
+JXVGPU_NEON_I8MM_FN inline void pack_pairs4(const jxvgpu_act_q8_0_block_t* const* xs, size_t bpr,
+                                            ActPairs4* dst) noexcept {
+    for (size_t b = 0; b < bpr; ++b) {
+        for (size_t p = 0; p < 2; ++p) {
+            const jxvgpu_act_q8_0_block_t& a0 = xs[2 * p][b];
+            const jxvgpu_act_q8_0_block_t& a1 = xs[2 * p + 1][b];
+            const int64x2_t l0 = vreinterpretq_s64_s8(vld1q_s8(a0.qs)), h0 = vreinterpretq_s64_s8(vld1q_s8(a0.qs + 16));
+            const int64x2_t l1 = vreinterpretq_s64_s8(vld1q_s8(a1.qs)), h1 = vreinterpretq_s64_s8(vld1q_s8(a1.qs + 16));
+            dst[b].b[p][0] = vreinterpretq_s8_s64(vzip1q_s64(l0, l1));
+            dst[b].b[p][1] = vreinterpretq_s8_s64(vzip2q_s64(l0, l1));
+            dst[b].b[p][2] = vreinterpretq_s8_s64(vzip1q_s64(h0, h1));
+            dst[b].b[p][3] = vreinterpretq_s8_s64(vzip2q_s64(h0, h1));
+            const float d4[4] = {a0.d * 0.0625f, a1.d * 0.0625f, a0.d * 0.0625f, a1.d * 0.0625f};
+            dst[b].dx[p] = vld1q_f32(d4);
+        }
+    }
+}
+
+/* 4 tokens against one 16-row group with SMMLA: tiles {r_a s0, r_a s1, r_b s0, r_b s1}. */
+template <size_t NP>
+JXVGPU_NEON_I8MM_FN inline void group_gemm_np(const uint8_t* grp, const ActPairs4* xa, size_t bpr,
+                                            float* const* outs) noexcept {
+    /* acc[g][rp][p]: sub-group g, row pair rp (rows 4g+2rp, 4g+2rp+1), token pair p. */
+    float32x4_t acc[4][2][NP];
+    for (size_t g = 0; g < 4; ++g)
+        for (size_t rp = 0; rp < 2; ++rp)
+            for (size_t p = 0; p < NP; ++p) acc[g][rp][p] = vdupq_n_f32(0.0f);
+    for (size_t b = 0; b < bpr; ++b) {
+        const uint8_t* col = grp + b * kColBytes;
+        const ActPairs4& a = xa[b];
+        for (size_t g = 0; g < 4; ++g) {
+            const uint8_t* sub = col + g * kSubBytes;
+            const float32x4_t dw = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(sub))));
+            const float32x4_t dw01 = vzip1q_f32(dw, dw); /* {d0, d0, d1, d1} */
+            const float32x4_t dw23 = vzip2q_f32(dw, dw); /* {d2, d2, d3, d3} */
+            const int8x16_t v0 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 8));
+            const int8x16_t v1 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 24));
+            const int8x16_t v2 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 40));
+            const int8x16_t v3 = vld1q_s8(reinterpret_cast<const int8_t*>(sub + 56));
+            const HighBits hb(sub + 72);
+            const int8x16_t r01k0 = q5lo(v0, hb.t[0]), r01k16 = q5hi(v0, hb.t[1]);
+            const int8x16_t r01k8 = q5lo(v2, hb.t[4]), r01k24 = q5hi(v2, hb.t[5]);
+            const int8x16_t r23k0 = q5lo(v1, hb.t[2]), r23k16 = q5hi(v1, hb.t[3]);
+            const int8x16_t r23k8 = q5lo(v3, hb.t[6]), r23k24 = q5hi(v3, hb.t[7]);
+            for (size_t p = 0; p < NP; ++p) {
+                int32x4_t t01 = vmmlaq_s32(vdupq_n_s32(0), r01k0, a.b[p][0]);
+                int32x4_t t23 = vmmlaq_s32(vdupq_n_s32(0), r23k0, a.b[p][0]);
+                t01 = vmmlaq_s32(t01, r01k8, a.b[p][1]);
+                t23 = vmmlaq_s32(t23, r23k8, a.b[p][1]);
+                t01 = vmmlaq_s32(t01, r01k16, a.b[p][2]);
+                t23 = vmmlaq_s32(t23, r23k16, a.b[p][2]);
+                t01 = vmmlaq_s32(t01, r01k24, a.b[p][3]);
+                t23 = vmmlaq_s32(t23, r23k24, a.b[p][3]);
+                acc[g][0][p] = vfmaq_f32(acc[g][0][p], vcvtq_f32_s32(t01), vmulq_f32(dw01, a.dx[p]));
+                acc[g][1][p] = vfmaq_f32(acc[g][1][p], vcvtq_f32_s32(t23), vmulq_f32(dw23, a.dx[p]));
+            }
+        }
+    }
+    for (size_t g = 0; g < 4; ++g)
+        for (size_t rp = 0; rp < 2; ++rp)
+            for (size_t p = 0; p < NP; ++p) {
+                float v[4];
+                vst1q_f32(v, acc[g][rp][p]);
+                const size_t r = 4 * g + 2 * rp;
+                outs[2 * p][r] = v[0];
+                outs[2 * p + 1][r] = v[1];
+                outs[2 * p][r + 1] = v[2];
+                outs[2 * p + 1][r + 1] = v[3];
+            }
+}
+
+JXVGPU_NEON_I8MM_FN inline void group_gemm4(const uint8_t* grp, const ActPairs4* xa, size_t bpr,
+                                            float* const* outs) noexcept {
+    group_gemm_np<2>(grp, xa, bpr, outs);
+}
+
+JXVGPU_NEON_I8MM_FN inline void gemm_i8mm(const uint8_t* w, const jxvgpu_act_q8_0_block_t* qx, float* out,
+                                          size_t seq_len, size_t groups, size_t bpr, size_t out_stride,
+                                          ActPairs4* packed) noexcept {
+    const size_t full = seq_len / 4 * 4;
+    const size_t rem = seq_len - full;
+    /* Leftover tokens are padded to the next pair (repeating the last token, extra outputs
+     * dropped in scratch) and run as an i8mm pair tile right after the last full tile, while
+     * that group's weights are still in L1. */
+    ActPairs4* tail = packed + bpr;
+    alignas(16) float scratch[kGroupRows];
+    if (rem > 1) {
+        const jxvgpu_act_q8_0_block_t* ts[4];
+        for (size_t t = 0; t < 4; ++t) ts[t] = qx + (full + (t < rem ? t : rem - 1)) * bpr;
+        pack_pairs4(ts, bpr, tail);
+    }
+    for (size_t s0 = 0; s0 < full; s0 += 4) {
+        const jxvgpu_act_q8_0_block_t* xs[4];
+        for (size_t s = 0; s < 4; ++s) xs[s] = qx + (s0 + s) * bpr;
+        pack_pairs4(xs, bpr, packed);
+        /* The 1-3 leftover tokens ride along with the last 4-token tile, group by group, so
+         * their SDOT pass reads weights the i8mm tile just pulled into L1. */
+        const bool fuse_tail = rem != 0 && s0 + 4 == full;
+        for (size_t rg = 0; rg < groups; ++rg) {
+            float* outs[4];
+            for (size_t s = 0; s < 4; ++s) outs[s] = out + (s0 + s) * out_stride + rg * kGroupRows;
+            const uint8_t* grp = w + rg * bpr * kColBytes;
+            group_gemm4(grp, packed, bpr, outs);
+            if (fuse_tail) {
+                float* touts[4];
+                for (size_t t = 0; t < 4; ++t)
+                    touts[t] = t < rem ? out + (full + t) * out_stride + rg * kGroupRows : scratch;
+                /* One leftover token is cheaper as SDOT than as a half-wasted pair tile. */
+                if (rem == 1) gemv_tokens(grp, qx + full * bpr, touts[0], 1, 1, bpr, out_stride);
+                else if (rem == 2) group_gemm_np<1>(grp, tail, bpr, touts);
+                else group_gemm_np<2>(grp, tail, bpr, touts);
+            }
+        }
+    }
+    if (full == 0) gemv_tokens(w, qx, out, seq_len, groups, bpr, out_stride);
+}
+#endif
+
+} // namespace jxvgpu_neon_q50p
+
+#endif
+
 extern "C" {
 
 jxvgpu_status_t jxvgpu_repack_neon_q4_0(const void* src, void* dst, size_t row_bytes, size_t bpr,
@@ -3002,6 +3210,47 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_neon_packed(
     const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t out_rows, size_t blocks_per_row) {
     return jxvgpu_kernel_matmul_q4_0_q8_0_neon_packed(w_packed, qx, out, 1, out_rows, blocks_per_row, out_rows);
+}
+
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_q8_0_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride) {
+#if JXVGPU_HAS_ARM_NEON_TU && JXVGPU_NEON_HAS_DOTPROD_VARIANT
+    if (out_rows % 16 != 0 || out_stride < out_rows) return JXVGPU_STATUS_INVALID_ARG;
+    if (jxvgpu_abi::mul3_overflows(out_rows, blocks_per_row, 22) ||
+        jxvgpu_abi::mul3_overflows(seq_len, out_stride, sizeof(float))) {
+        return JXVGPU_STATUS_OVERFLOW;
+    }
+    if (seq_len == 0 || out_rows == 0) return JXVGPU_STATUS_OK;
+    if (w_packed == nullptr || (blocks_per_row > 0 && qx == nullptr) || out == nullptr) {
+        return JXVGPU_STATUS_INVALID_ARG;
+    }
+    if (!neon_cpu_has_dotprod()) return JXVGPU_STATUS_UNSUPPORTED_ISA;
+    const auto* w = static_cast<const uint8_t*>(w_packed);
+    const size_t groups = out_rows / 16;
+#if JXVGPU_NEON_HAS_I8MM_VARIANT
+    if (seq_len >= 4 && neon_cpu_has_i8mm()) {
+        auto* packed = static_cast<jxvgpu_neon_q50p::ActPairs4*>(
+            std::aligned_alloc(16, 2 * blocks_per_row * sizeof(jxvgpu_neon_q50p::ActPairs4)));
+        if (packed != nullptr) {
+            jxvgpu_neon_q50p::gemm_i8mm(w, qx, out, seq_len, groups, blocks_per_row, out_stride, packed);
+            std::free(packed);
+            return JXVGPU_STATUS_OK;
+        }
+    }
+#endif
+    jxvgpu_neon_q50p::gemv_tokens(w, qx, out, seq_len, groups, blocks_per_row, out_stride);
+    return JXVGPU_STATUS_OK;
+#else
+    (void)w_packed; (void)qx; (void)out; (void)seq_len; (void)out_rows; (void)blocks_per_row; (void)out_stride;
+    return JXVGPU_STATUS_UNSUPPORTED_ISA;
+#endif
+}
+
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_q8_0_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row) {
+    return jxvgpu_kernel_matmul_q5_0_q8_0_neon_packed(w_packed, qx, out, 1, out_rows, blocks_per_row, out_rows);
 }
 
 } // extern "C"
