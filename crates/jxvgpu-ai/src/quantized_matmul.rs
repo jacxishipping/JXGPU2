@@ -4354,7 +4354,8 @@ mod tests {
                 q5.extend_from_slice(
                     &f32_to_f16(0.01 + 0.001 * ((r + 2 * b) % 5) as f32).to_le_bytes(),
                 );
-                let qh = (r as u32 * 0x9E37_79B9) ^ (b as u32).wrapping_mul(0x85EB_CA6B);
+                let qh =
+                    (r as u32).wrapping_mul(0x9E37_79B9) ^ (b as u32).wrapping_mul(0x85EB_CA6B);
                 q5.extend_from_slice(&qh.to_le_bytes());
                 for i in 0..16 {
                     q5.push(((r * 37 + b * 11 + i * 23) % 256) as u8);
