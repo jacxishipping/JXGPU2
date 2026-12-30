@@ -1088,6 +1088,9 @@ inline __m512 q3k_scale16_f32(const uint8_t* p) noexcept {
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(p))));
 }
 
+/* GEMV over the packed Q3_K layout. Each (weight-half, chunk) high-bit vector is loaded once and
+ * each 2-bit quant vector once per half nh, then reused for its four bit planes; the 16
+ * (k, weight-half) int32 accumulators stay in registers for the whole super-block. */
 inline void gemv_q3_k_impl(
     const uint8_t* base,
     const jxvgpu_act_q8_0_block_t* qx,
@@ -1096,7 +1099,8 @@ inline void gemv_q3_k_impl(
     size_t superblocks_per_row
 ) noexcept {
     const size_t row_groups = out_rows / kRowGroup;
-    const __m512i zero = _mm512_setzero_si512();
+    const __m512i m3 = _mm512_set1_epi8(0x03);
+    const __m512i four = _mm512_set1_epi8(4);
     for (size_t rg = 0; rg < row_groups; ++rg) {
         __m512 acc = _mm512_setzero_ps();
         const uint8_t* grp = base + rg * superblocks_per_row * kQ3KSuperBytes;
@@ -1110,48 +1114,49 @@ inline void gemv_q3_k_impl(
                     _mm_prefetch(reinterpret_cast<const char*>(next + p), _MM_HINT_T0);
                 }
             }
+            const jxvgpu_act_q8_0_block_t* a = &qx[sb * 8];
+            __m512i ia[8][2];
+#define JXVGPU_Q3K_ZERO(K) ia[K][0] = _mm512_setzero_si512(); ia[K][1] = _mm512_setzero_si512();
+            JXVGPU_Q3K_ZERO(0) JXVGPU_Q3K_ZERO(1) JXVGPU_Q3K_ZERO(2) JXVGPU_Q3K_ZERO(3)
+            JXVGPU_Q3K_ZERO(4) JXVGPU_Q3K_ZERO(5) JXVGPU_Q3K_ZERO(6) JXVGPU_Q3K_ZERO(7)
+#undef JXVGPU_Q3K_ZERO
+#define JXVGPU_Q3K_PLANE(K, J, BH, C)                                                              \
+    {                                                                                              \
+        const __m512i q = _mm512_and_si512(_mm512_srli_epi32(qs, 2 * (J)), m3);                    \
+        const __mmask64 hb = _mm512_test_epi8_mask(hm, _mm512_set1_epi8(static_cast<char>(1 << (K)))); \
+        ia[K][BH] = _mm512_dpbusd_epi32(ia[K][BH], _mm512_mask_add_epi8(q, hb, q, four),           \
+                                        act_chunk(a + (K), (C) + 4 * (BH)));                       \
+    }
+#define JXVGPU_Q3K_CHUNK(BH, C)                                                                    \
+    {                                                                                              \
+        const __m512i hm = _mm512_loadu_si512(                                                     \
+            reinterpret_cast<const void*>(blk + kQ3KQhOffset + (BH) * 256 + (C) * 64));            \
+        {                                                                                          \
+            const __m512i qs = _mm512_loadu_si512(reinterpret_cast<const void*>(blk + (BH) * 256 + (C) * 64)); \
+            JXVGPU_Q3K_PLANE(0, 0, BH, C) JXVGPU_Q3K_PLANE(1, 1, BH, C)                            \
+            JXVGPU_Q3K_PLANE(2, 2, BH, C) JXVGPU_Q3K_PLANE(3, 3, BH, C)                            \
+        }                                                                                          \
+        {                                                                                          \
+            const __m512i qs = _mm512_loadu_si512(reinterpret_cast<const void*>(blk + 512 + (BH) * 256 + (C) * 64)); \
+            JXVGPU_Q3K_PLANE(4, 0, BH, C) JXVGPU_Q3K_PLANE(5, 1, BH, C)                            \
+            JXVGPU_Q3K_PLANE(6, 2, BH, C) JXVGPU_Q3K_PLANE(7, 3, BH, C)                            \
+        }                                                                                          \
+    }
+            JXVGPU_Q3K_CHUNK(0, 0) JXVGPU_Q3K_CHUNK(0, 1) JXVGPU_Q3K_CHUNK(0, 2) JXVGPU_Q3K_CHUNK(0, 3)
+            JXVGPU_Q3K_CHUNK(1, 0) JXVGPU_Q3K_CHUNK(1, 1) JXVGPU_Q3K_CHUNK(1, 2) JXVGPU_Q3K_CHUNK(1, 3)
+#undef JXVGPU_Q3K_CHUNK
+#undef JXVGPU_Q3K_PLANE
             const __m512 dvec = f16x16_to_f32(blk + kQ3KDOffset);
             for (size_t k = 0; k < 8; ++k) {
-                const int nh = static_cast<int>(k >> 2);
-                const int shift = 2 * static_cast<int>(k & 3);
-                const uint8_t* qs0 = blk + nh * 512;
-                const uint8_t* qs1 = qs0 + 256;
-                const uint8_t* hm0 = blk + kQ3KQhOffset;
-                const uint8_t* hm1 = hm0 + 256;
-                const jxvgpu_act_q8_0_block_t* a = &qx[sb * 8 + k];
-                __m512i d00 = zero;
-                __m512i d01 = zero;
-                __m512i d10 = zero;
-                __m512i d11 = zero;
-                for (int c = 0; c < 2; ++c) {
-                    d00 = _mm512_dpbusd_epi32(
-                        d00, q3k_weight_chunk(qs0 + c * 64, hm0 + c * 64, shift,
-                                              static_cast<int>(k)), act_chunk(a, c));
-                    d10 = _mm512_dpbusd_epi32(
-                        d10, q3k_weight_chunk(qs1 + c * 64, hm1 + c * 64, shift,
-                                              static_cast<int>(k)), act_chunk(a, c + 4));
-                }
-                for (int c = 2; c < 4; ++c) {
-                    d01 = _mm512_dpbusd_epi32(
-                        d01, q3k_weight_chunk(qs0 + c * 64, hm0 + c * 64, shift,
-                                              static_cast<int>(k)), act_chunk(a, c));
-                    d11 = _mm512_dpbusd_epi32(
-                        d11, q3k_weight_chunk(qs1 + c * 64, hm1 + c * 64, shift,
-                                              static_cast<int>(k)), act_chunk(a, c + 4));
-                }
                 const __m512i i0 = _mm512_sub_epi32(
-                    _mm512_add_epi32(d00, d01),
-                    _mm512_set1_epi32(4 * static_cast<int>(a->sum_q_lo)));
+                    ia[k][0], _mm512_set1_epi32(4 * static_cast<int>(a[k].sum_q_lo)));
                 const __m512i i1 = _mm512_sub_epi32(
-                    _mm512_add_epi32(d10, d11),
-                    _mm512_set1_epi32(4 * static_cast<int>(a->sum_q_hi)));
+                    ia[k][1], _mm512_set1_epi32(4 * static_cast<int>(a[k].sum_q_hi)));
                 const __m512 sc0 = q3k_scale16_f32(blk + kQ3KScaleOffset + (2 * k) * 16);
                 const __m512 sc1 = q3k_scale16_f32(blk + kQ3KScaleOffset + (2 * k + 1) * 16);
-                const __m512 factor = _mm512_mul_ps(dvec, _mm512_set1_ps(a->d));
-                acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(i0), _mm512_mul_ps(factor, sc0), acc);
-                acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(i1), _mm512_mul_ps(factor, sc1), acc);
+                const __m512 factor = _mm512_mul_ps(dvec, _mm512_set1_ps(a[k].d));
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0), _mm512_mul_ps(factor, sc0), acc);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1), _mm512_mul_ps(factor, sc1), acc);
             }
         }
         store_lane_row(out, rg, acc);
