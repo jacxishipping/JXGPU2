@@ -3130,20 +3130,33 @@ template <bool Q5>
 JXVGPU_NEON_DOTPROD_FN inline void gemm(const uint8_t* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
                                         size_t seq_len, size_t out_rows, size_t nsb, size_t out_stride) noexcept {
     const size_t groups = out_rows / kGroupRows;
-    for (size_t s0 = 0; s0 < seq_len; s0 += 4) {
-        const size_t sn = std::min<size_t>(4, seq_len - s0);
+    /* A 1-3 token tail runs per group right after the last full 4-token tile, while that
+     * group's weights are still in L1, instead of streaming every weight a second time. */
+    const size_t full = seq_len / 4 * 4, rem = seq_len - full;
+    const auto tile = [&](const uint8_t* grp, size_t s0, size_t sn, size_t rg) {
         const jxvgpu_act_q8_k_block_t* xs[4] = {nullptr, nullptr, nullptr, nullptr};
-        for (size_t s = 0; s < sn; ++s) xs[s] = qx + (s0 + s) * nsb;
+        float* outs[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (size_t s = 0; s < sn; ++s) {
+            xs[s] = qx + (s0 + s) * nsb;
+            outs[s] = out + (s0 + s) * out_stride + rg * kGroupRows;
+        }
+        switch (sn) {
+            case 1: group_tile<1, Q5>(grp, xs, nsb, outs); break;
+            case 2: group_tile<2, Q5>(grp, xs, nsb, outs); break;
+            case 3: group_tile<3, Q5>(grp, xs, nsb, outs); break;
+            default: group_tile<4, Q5>(grp, xs, nsb, outs); break;
+        }
+    };
+    if (full == 0) {
+        for (size_t rg = 0; rg < groups; ++rg) tile(w + rg * nsb * Geo<Q5>::kColBytes, 0, rem, rg);
+        return;
+    }
+    for (size_t s0 = 0; s0 < full; s0 += 4) {
+        const bool fuse_tail = rem != 0 && s0 + 4 == full;
         for (size_t rg = 0; rg < groups; ++rg) {
             const uint8_t* grp = w + rg * nsb * Geo<Q5>::kColBytes;
-            float* outs[4] = {nullptr, nullptr, nullptr, nullptr};
-            for (size_t s = 0; s < sn; ++s) outs[s] = out + (s0 + s) * out_stride + rg * kGroupRows;
-            switch (sn) {
-                case 1: group_tile<1, Q5>(grp, xs, nsb, outs); break;
-                case 2: group_tile<2, Q5>(grp, xs, nsb, outs); break;
-                case 3: group_tile<3, Q5>(grp, xs, nsb, outs); break;
-                default: group_tile<4, Q5>(grp, xs, nsb, outs); break;
-            }
+            tile(grp, s0, 4, rg);
+            if (fuse_tail) tile(grp, full, rem, rg);
         }
     }
 }
@@ -3341,20 +3354,33 @@ JXVGPU_NEON_DOTPROD_FN inline void group_tile(const uint8_t* grp, const jxvgpu_a
 JXVGPU_NEON_DOTPROD_FN inline void gemm(const uint8_t* w, const jxvgpu_act_q8_k_block_t* qx, float* out,
                                         size_t seq_len, size_t out_rows, size_t nsb, size_t out_stride) noexcept {
     const size_t groups = out_rows / kGroupRows;
-    for (size_t s0 = 0; s0 < seq_len; s0 += 4) {
-        const size_t sn = std::min<size_t>(4, seq_len - s0);
+    /* A 1-3 token tail runs per group right after the last full 4-token tile, while that
+     * group's weights are still in L1, instead of streaming every weight a second time. */
+    const size_t full = seq_len / 4 * 4, rem = seq_len - full;
+    const auto tile = [&](const uint8_t* grp, size_t s0, size_t sn, size_t rg) {
         const jxvgpu_act_q8_k_block_t* xs[4] = {nullptr, nullptr, nullptr, nullptr};
-        for (size_t s = 0; s < sn; ++s) xs[s] = qx + (s0 + s) * nsb;
+        float* outs[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (size_t s = 0; s < sn; ++s) {
+            xs[s] = qx + (s0 + s) * nsb;
+            outs[s] = out + (s0 + s) * out_stride + rg * kGroupRows;
+        }
+        switch (sn) {
+            case 1: group_tile<1>(grp, xs, nsb, outs); break;
+            case 2: group_tile<2>(grp, xs, nsb, outs); break;
+            case 3: group_tile<3>(grp, xs, nsb, outs); break;
+            default: group_tile<4>(grp, xs, nsb, outs); break;
+        }
+    };
+    if (full == 0) {
+        for (size_t rg = 0; rg < groups; ++rg) tile(w + rg * nsb * kColBytes, 0, rem, rg);
+        return;
+    }
+    for (size_t s0 = 0; s0 < full; s0 += 4) {
+        const bool fuse_tail = rem != 0 && s0 + 4 == full;
         for (size_t rg = 0; rg < groups; ++rg) {
             const uint8_t* grp = w + rg * nsb * kColBytes;
-            float* outs[4] = {nullptr, nullptr, nullptr, nullptr};
-            for (size_t s = 0; s < sn; ++s) outs[s] = out + (s0 + s) * out_stride + rg * kGroupRows;
-            switch (sn) {
-                case 1: group_tile<1>(grp, xs, nsb, outs); break;
-                case 2: group_tile<2>(grp, xs, nsb, outs); break;
-                case 3: group_tile<3>(grp, xs, nsb, outs); break;
-                default: group_tile<4>(grp, xs, nsb, outs); break;
-            }
+            tile(grp, s0, 4, rg);
+            if (fuse_tail) tile(grp, full, rem, rg);
         }
     }
 }
