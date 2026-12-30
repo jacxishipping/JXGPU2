@@ -687,6 +687,30 @@ impl SimdDispatcher {
         )
     }
 
+    /// Dispatches packed-layout Q3_K x ActQ8_K GEMV (AArch64 packed layout).
+    pub fn dispatch_matvec_q3_k_q8_k_neon_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        CppKernelBridge::matvec_q3_k_q8_k_neon_packed(w_packed, qx, out)
+    }
+
+    /// Dispatches packed-layout Q3_K x ActQ8_K batched GEMM (AArch64 packed layout).
+    pub fn dispatch_matmul_q3_k_q8_k_neon_packed(
+        &self,
+        w_packed: &[u8],
+        qx: &[jxvgpu_core::ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+    ) -> JxResult<()> {
+        CppKernelBridge::matmul_q3_k_q8_k_neon_packed(
+            w_packed, qx, out, seq_len, out_rows, out_rows,
+        )
+    }
+
     /// Dispatches packed-layout Q6_K x ActQ8_K GEMV (AArch64 packed layout).
     pub fn dispatch_matvec_q6_k_q8_k_neon_packed(
         &self,

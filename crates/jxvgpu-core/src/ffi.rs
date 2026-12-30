@@ -753,6 +753,22 @@ extern "C" {
         superblocks_per_row: usize,
         out_stride: usize,
     ) -> i32;
+    fn jxvgpu_kernel_matvec_q3_k_q8_k_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        out_rows: usize,
+        superblocks_per_row: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matmul_q3_k_q8_k_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_KBlock,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        superblocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
     fn jxvgpu_kernel_matvec_q6_k_q8_k_neon_packed(
         w_packed: *const core::ffi::c_void,
         qx: *const ActQ8_KBlock,
@@ -5063,6 +5079,59 @@ impl CppKernelBridge {
             "matmul_q5_k_q8_k_neon_packed",
             jxvgpu_kernel_matmul_q5_k_q8_k_neon_packed,
             jxvgpu_kernel_matmul_q5_k_q8_k_neon_packed,
+        )
+    }
+
+    /// `Q3_K × ActQ8_K` GEMV over the AArch64 packed layout (rows in lanes, 114 bytes per row
+    /// per super-block, 16-row groups).
+    pub fn matvec_q3_k_q8_k_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        if out.len() % 16 != 0 {
+            return Err(JxError::InvalidArgument(
+                "matvec_q3_k_q8_k_neon_packed: out rows must be a multiple of 16".into(),
+            ));
+        }
+        Self::matvec_q8_k_impl(
+            w_packed,
+            qx,
+            out,
+            114,
+            true,
+            "matvec_q3_k_q8_k_neon_packed",
+            jxvgpu_kernel_matvec_q3_k_q8_k_neon_packed,
+            jxvgpu_kernel_matvec_q3_k_q8_k_neon_packed,
+        )
+    }
+
+    /// `Q3_K × ActQ8_K` batched GEMM over the AArch64 packed layout.
+    pub fn matmul_q3_k_q8_k_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_KBlock],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        out_stride: usize,
+    ) -> JxResult<()> {
+        if out_rows % 16 != 0 {
+            return Err(JxError::InvalidArgument(
+                "matmul_q3_k_q8_k_neon_packed: out rows must be a multiple of 16".into(),
+            ));
+        }
+        Self::matmul_q8_k_impl(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            out_stride,
+            114,
+            true,
+            "matmul_q3_k_q8_k_neon_packed",
+            jxvgpu_kernel_matmul_q3_k_q8_k_neon_packed,
+            jxvgpu_kernel_matmul_q3_k_q8_k_neon_packed,
         )
     }
 
