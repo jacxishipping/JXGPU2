@@ -825,6 +825,22 @@ extern "C" {
         blocks_per_row: usize,
         out_stride: usize,
     ) -> i32;
+    fn jxvgpu_kernel_matmul_q5_0_q8_0_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        seq_len: usize,
+        out_rows: usize,
+        blocks_per_row: usize,
+        out_stride: usize,
+    ) -> i32;
+    fn jxvgpu_kernel_matvec_q5_0_q8_0_neon_packed(
+        w_packed: *const core::ffi::c_void,
+        qx: *const ActQ8_0Block,
+        out: *mut f32,
+        out_rows: usize,
+        blocks_per_row: usize,
+    ) -> i32;
     fn jxvgpu_repack_neon_q4_0(
         src: *const core::ffi::c_void,
         dst: *mut core::ffi::c_void,
@@ -5100,6 +5116,46 @@ impl CppKernelBridge {
             false,
             "matmul_q4_0_q8_0_neon_packed",
             jxvgpu_kernel_matmul_q4_0_q8_0_neon_packed,
+        )
+    }
+
+    /// `Q5_0 × ActQ8_0` GEMV over the AArch64 packed layout (4-row interleave, SDOT by element).
+    pub fn matvec_q5_0_q8_0_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+    ) -> JxResult<()> {
+        Self::run_matvec_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            22,
+            false,
+            "matvec_q5_0_q8_0_neon_packed",
+            jxvgpu_kernel_matvec_q5_0_q8_0_neon_packed,
+        )
+    }
+
+    /// `Q5_0 × ActQ8_0` batched GEMM over the AArch64 packed layout.
+    pub fn matmul_q5_0_q8_0_neon_packed(
+        w_packed: &[u8],
+        qx: &[ActQ8_0Block],
+        out: &mut [f32],
+        seq_len: usize,
+        out_rows: usize,
+        in_cols: usize,
+    ) -> JxResult<()> {
+        Self::run_matmul_packed_unchecked_isa(
+            w_packed,
+            qx,
+            out,
+            seq_len,
+            out_rows,
+            in_cols,
+            22,
+            false,
+            "matmul_q5_0_q8_0_neon_packed",
+            jxvgpu_kernel_matmul_q5_0_q8_0_neon_packed,
         )
     }
 

@@ -755,6 +755,9 @@ impl SimdDispatcher {
         qx: &[jxvgpu_core::ActQ8_0Block],
         out: &mut [f32],
     ) -> JxResult<()> {
+        if self.supports_neon_packed_q4_0() {
+            return CppKernelBridge::matvec_q5_0_q8_0_neon_packed(w_packed, qx, out);
+        }
         CppKernelBridge::matvec_q5_0_q8_0_avx512_vnni_packed(w_packed, qx, out)
     }
 
@@ -768,6 +771,11 @@ impl SimdDispatcher {
         out_rows: usize,
         in_cols: usize,
     ) -> JxResult<()> {
+        if self.supports_neon_packed_q4_0() {
+            return CppKernelBridge::matmul_q5_0_q8_0_neon_packed(
+                w_packed, qx, out, seq_len, out_rows, in_cols,
+            );
+        }
         CppKernelBridge::matmul_q5_0_q8_0_avx512_vnni_packed(
             w_packed, qx, out, seq_len, out_rows, in_cols,
         )

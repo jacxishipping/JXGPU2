@@ -666,6 +666,13 @@ jxvgpu_status_t jxvgpu_kernel_matvec_q4_0_q8_0_neon_packed(
 jxvgpu_status_t jxvgpu_kernel_matmul_q4_0_q8_0_neon_packed(
     const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
     size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
+/* ARM64 packed Q5_0 (same 352-byte container as the x86 packed layout; see kernels_neon.cpp). */
+jxvgpu_status_t jxvgpu_kernel_matvec_q5_0_q8_0_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t out_rows, size_t blocks_per_row);
+jxvgpu_status_t jxvgpu_kernel_matmul_q5_0_q8_0_neon_packed(
+    const void* w_packed, const jxvgpu_act_q8_0_block_t* qx, float* out,
+    size_t seq_len, size_t out_rows, size_t blocks_per_row, size_t out_stride);
 /* ARM64 NEON ActQ8_K quantization and K-quant integer GEMV/GEMM (SDOT selected at runtime). */
 jxvgpu_status_t jxvgpu_quantize_act_q8_k_f32_neon(
     const float* x, jxvgpu_act_q8_k_block_t* out_blocks, size_t num_blocks);
