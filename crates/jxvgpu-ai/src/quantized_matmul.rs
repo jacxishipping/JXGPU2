@@ -2764,7 +2764,7 @@ fn repack_q6_k_range(
                     for c in 0..8usize {
                         for k in 0..4usize {
                             let l = c * 4 + k;
-                            let idx = 256 + (c / 4) * 64 + lane * 4 + k;
+                            let idx = 256 + (c / 4) * 64 + swap12_index(lane * 4 + k);
                             if c % 4 == 0 {
                                 gp[idx] = 0;
                             }
@@ -2853,6 +2853,18 @@ fn repack_q5_k_range(
 }
 
 /// Repacks `rg_lo..rg_hi` 16-row groups of Q3_K super-blocks into the packed layout.
+/// Byte index `j` of a 64-byte vector with its 128-bit lanes 1 and 2 swapped (self-inverse);
+/// the x86 packed Q6_K high-bit planes are stored in this order.
+#[inline]
+fn swap12_index(j: usize) -> usize {
+    let b = match j >> 4 {
+        1 => 2,
+        2 => 1,
+        b => b,
+    };
+    b * 16 + (j & 15)
+}
+
 /// Rust fallback for `jxvgpu_repack_vnni_q2_k` (same layout).
 fn repack_q2_k_range(
     src: &[u8],
@@ -3372,7 +3384,7 @@ fn dequantize_row_vnni_packed(
                                 2 => p1 & 0x0F,
                                 _ => p1 >> 4,
                             };
-                            let plane = gp[256 + (c / 4) * 64 + lane * 4 + k];
+                            let plane = gp[256 + (c / 4) * 64 + swap12_index(lane * 4 + k)];
                             let high2 = (plane >> (2 * (c % 4))) & 3;
                             let q = (low | (high2 << 4)) as i32 - 32;
                             dst[sb * 256 + g * 32 + l] = d * sc * q as f32;

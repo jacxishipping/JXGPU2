@@ -140,12 +140,12 @@ inline void gemv_q4_0_impl(
             __m512i d1a = _mm512_setzero_si512();
             __m512i d1b = _mm512_setzero_si512();
             for (int c = 0; c < 4; ++c) {
-                d0a = _mm512_dpbusd_epi32(d0a, unpack_q4_chunk(blk0 + c * 32), act_chunk(&qx[b], c));
-                d1a = _mm512_dpbusd_epi32(d1a, unpack_q4_chunk(blk1 + c * 32), act_chunk(&qx[b + 1], c));
+                d0a = _mm512_dpbusd_epi32(d0a, unpack_q4_chunk_x(blk0 + c * 32), act_chunk(&qx[b], c));
+                d1a = _mm512_dpbusd_epi32(d1a, unpack_q4_chunk_x(blk1 + c * 32), act_chunk(&qx[b + 1], c));
             }
             for (int c = 4; c < 8; ++c) {
-                d0b = _mm512_dpbusd_epi32(d0b, unpack_q4_chunk(blk0 + c * 32), act_chunk(&qx[b], c));
-                d1b = _mm512_dpbusd_epi32(d1b, unpack_q4_chunk(blk1 + c * 32), act_chunk(&qx[b + 1], c));
+                d0b = _mm512_dpbusd_epi32(d0b, unpack_q4_chunk_x(blk0 + c * 32), act_chunk(&qx[b], c));
+                d1b = _mm512_dpbusd_epi32(d1b, unpack_q4_chunk_x(blk1 + c * 32), act_chunk(&qx[b + 1], c));
             }
             const int sx0 = block_sum(&qx[b]);
             const int sx1 = block_sum(&qx[b + 1]);
@@ -156,20 +156,20 @@ inline void gemv_q4_0_impl(
             const __m512 dw0 = f16x16_to_f32(blk0 + 256);
             const __m512 dw1 = f16x16_to_f32(blk1 + 256);
             acc = _mm512_fmadd_ps(
-                _mm512_cvtepi32_ps(idot0), _mm512_mul_ps(dw0, _mm512_set1_ps(qx[b].d)), acc);
+                _mm512_cvtepi32_ps(swap_lanes_12(idot0)), _mm512_mul_ps(dw0, _mm512_set1_ps(qx[b].d)), acc);
             acc = _mm512_fmadd_ps(
-                _mm512_cvtepi32_ps(idot1), _mm512_mul_ps(dw1, _mm512_set1_ps(qx[b + 1].d)), acc);
+                _mm512_cvtepi32_ps(swap_lanes_12(idot1)), _mm512_mul_ps(dw1, _mm512_set1_ps(qx[b + 1].d)), acc);
         }
         for (; b < blocks_per_row; ++b) {
             const uint8_t* blk = base + (rg * blocks_per_row + b) * kQ4_0BlockBytes;
             __m512i idot = _mm512_setzero_si512();
             for (int c = 0; c < 8; ++c) {
-                idot = _mm512_dpbusd_epi32(idot, unpack_q4_chunk(blk + c * 32), act_chunk(&qx[b], c));
+                idot = _mm512_dpbusd_epi32(idot, unpack_q4_chunk_x(blk + c * 32), act_chunk(&qx[b], c));
             }
             idot = _mm512_sub_epi32(idot, _mm512_set1_epi32(8 * block_sum(&qx[b])));
             const __m512 dw = f16x16_to_f32(blk + 256);
             acc = _mm512_fmadd_ps(
-                _mm512_cvtepi32_ps(idot), _mm512_mul_ps(dw, _mm512_set1_ps(qx[b].d)), acc);
+                _mm512_cvtepi32_ps(swap_lanes_12(idot)), _mm512_mul_ps(dw, _mm512_set1_ps(qx[b].d)), acc);
         }
         store_lane_row(out, rg, acc);
     }
@@ -785,24 +785,31 @@ inline uint32_t load_u32(const uint8_t* p) noexcept {
 // ---------------------------------------------------------------------------------------------
 // Q6_K: 256-weight super-blocks, 8 groups of 32 weights (two 16-weight sub-blocks each).
 // Packed group (416 B): 8x32 B nibble chunks + 2x64 B high-2-bit planes + 2x16 B i8 scales.
-// High plane P[h] (h = 0 for chunks 0..3, 1 for chunks 4..7) is in the unpacked chunk's byte
-// order: byte 4*lane + k holds, at bits 2*(c%4), the high 2 bits of weight k of chunk c for that
+// High plane P[h] (h = 0 for chunks 0..3, 1 for chunks 4..7) is in unpack_q4_chunk_x's byte
+// order (unpacked chunk order with 128-bit lanes 1 and 2 swapped): byte swap12(4*lane + k) holds, at bits 2*(c%4), the high 2 bits of weight k of chunk c for that
 // lane, so one shift + mask lines them up with the chunk's nibbles at bits 4..5.
 // The 256-weight super-block ends with 16 f16 d values in lane order (offset 3328).
 // ---------------------------------------------------------------------------------------------
 
+/* Byte index j of a 64-byte vector with 128-bit lanes 1 and 2 swapped (self-inverse). */
+constexpr int swap12_index(int j) noexcept {
+    return (((j >> 4) == 1) ? 2 : ((j >> 4) == 2) ? 1 : (j >> 4)) * 16 + (j & 15);
+}
+
+/* Chunk c of a packed Q6_K group as 6-bit weights, with 128-bit lanes 1 and 2 swapped (the
+ * high-bit planes are stored in that order); dot sums need swap_lanes_12. */
 inline __m512i q6_weight_chunk(const uint8_t* grp, int c) noexcept {
-    const __m512i nib = unpack_q4_chunk(grp + c * 32);
+    const __m512i nib = unpack_q4_chunk_x(grp + c * 32);
     const __m512i p = _mm512_loadu_si512(reinterpret_cast<const void*>(grp + 256 + (c / 4) * 64));
-    const __m512i m30 = _mm512_set1_epi8(0x30);
-    __m512i hi;
+    __m512i ps;
     switch (c % 4) {
-        case 0: hi = _mm512_and_si512(_mm512_slli_epi16(p, 4), m30); break;
-        case 1: hi = _mm512_and_si512(_mm512_slli_epi16(p, 2), m30); break;
-        case 2: hi = _mm512_and_si512(p, m30); break;
-        default: hi = _mm512_and_si512(_mm512_srli_epi16(p, 2), m30); break;
+        case 0: ps = _mm512_slli_epi16(p, 4); break;
+        case 1: ps = _mm512_slli_epi16(p, 2); break;
+        case 2: ps = p; break;
+        default: ps = _mm512_srli_epi16(p, 2); break;
     }
-    return _mm512_or_si512(nib, hi);
+    // nib | (ps & 0x30)
+    return _mm512_ternarylogic_epi32(nib, ps, _mm512_set1_epi8(0x30), 0xF8);
 }
 
 inline __m512 q6_scale16(const uint8_t* p) noexcept {
@@ -842,10 +849,10 @@ inline void gemv_q6_k_impl(
                 const __m512 sc0 = q6_scale16(gp + 384);
                 const __m512 sc1 = q6_scale16(gp + 400);
                 acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(id0),
+                    _mm512_cvtepi32_ps(swap_lanes_12(id0)),
                     _mm512_mul_ps(_mm512_mul_ps(dvec, sc0), _mm512_set1_ps(dx)), acc);
                 acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(id1),
+                    _mm512_cvtepi32_ps(swap_lanes_12(id1)),
                     _mm512_mul_ps(_mm512_mul_ps(dvec, sc1), _mm512_set1_ps(dx)), acc);
             }
         }
@@ -905,8 +912,8 @@ inline void gemm_q6_k_impl(
                     const __m512i d1 = _mm512_sub_epi32(
                         id1[j], _mm512_set1_epi32(32 * static_cast<int>(a->sum_q_hi)));
                     const __m512 dxv = _mm512_set1_ps(a->d);
-                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), _mm512_mul_ps(dsc0, dxv), acc[j]);
-                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d1), _mm512_mul_ps(dsc1, dxv), acc[j]);
+                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(swap_lanes_12(d0)), _mm512_mul_ps(dsc0, dxv), acc[j]);
+                    acc[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(swap_lanes_12(d1)), _mm512_mul_ps(dsc1, dxv), acc[j]);
                 }
             }
         }
@@ -2113,7 +2120,7 @@ jxvgpu_status_t jxvgpu_repack_vnni_q6_k(
                     for (int c = 0; c < 8; ++c) {
                         for (int k = 0; k < 4; ++k) {
                             const int l = c * 4 + k;
-                            uint8_t& slot = gp[256 + (c / 4) * 64 + lane * 4 + k];
+                            uint8_t& slot = gp[256 + (c / 4) * 64 + swap12_index(lane * 4 + k)];
                             if (c % 4 == 0) slot = 0;
                             slot = static_cast<uint8_t>(slot | (((qh[l] >> shift) & 3) << ((c % 4) * 2)));
                         }
