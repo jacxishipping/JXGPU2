@@ -581,8 +581,10 @@ inline void gemv_q4_k_impl(
         const uint8_t* grp = base + rg * superblocks_per_row * kQ4KSuperBytes;
         for (size_t sb = 0; sb < superblocks_per_row; ++sb) {
             const uint8_t* blk = grp + sb * kQ4KSuperBytes;
-            const __m512 dvec = f16x16_to_f32(blk + kQ4KMetaOffset);
-            const __m512 dminvec = f16x16_to_f32(blk + kQ4KMetaOffset + 32);
+            // accd = sum_s dx_s * sc_s * dot_s, accm = sum_s dx_s * sum_s(q) * mn_s; d and dmin are
+            // applied once per super-block.
+            __m512 accd = _mm512_setzero_ps();
+            __m512 accm = _mm512_setzero_ps();
             size_t s = 0;
             for (; s + 2 <= 8; s += 2) {
                 const jxvgpu_act_q8_0_block_t* a0 = &qx[sb * 8 + s];
@@ -616,19 +618,17 @@ inline void gemv_q4_k_impl(
                 const float dx1 = a1->d;
                 const float sx0 = dx0 * static_cast<float>(block_sum(a0));
                 const float sx1 = dx1 * static_cast<float>(block_sum(a1));
-                acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(swap_lanes_12(_mm512_add_epi32(d00, d01))),
-                    _mm512_mul_ps(_mm512_mul_ps(dvec, sc0), _mm512_set1_ps(dx0)),
-                    acc);
-                acc = _mm512_sub_ps(
-                    acc, _mm512_mul_ps(_mm512_mul_ps(dminvec, mn0), _mm512_set1_ps(sx0)));
-                acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(swap_lanes_12(_mm512_add_epi32(d10, d11))),
-                    _mm512_mul_ps(_mm512_mul_ps(dvec, sc1), _mm512_set1_ps(dx1)),
-                    acc);
-                acc = _mm512_sub_ps(
-                    acc, _mm512_mul_ps(_mm512_mul_ps(dminvec, mn1), _mm512_set1_ps(sx1)));
+                accd = _mm512_fmadd_ps(
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(swap_lanes_12(_mm512_add_epi32(d00, d01))), sc0),
+                    _mm512_set1_ps(dx0), accd);
+                accd = _mm512_fmadd_ps(
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(swap_lanes_12(_mm512_add_epi32(d10, d11))), sc1),
+                    _mm512_set1_ps(dx1), accd);
+                accm = _mm512_fmadd_ps(mn0, _mm512_set1_ps(sx0), accm);
+                accm = _mm512_fmadd_ps(mn1, _mm512_set1_ps(sx1), accm);
             }
+            acc = _mm512_fmadd_ps(accd, f16x16_to_f32(blk + kQ4KMetaOffset), acc);
+            acc = _mm512_fnmadd_ps(accm, f16x16_to_f32(blk + kQ4KMetaOffset + 32), acc);
         }
         store_lane_row(out, rg, acc);
     }
@@ -831,7 +831,7 @@ inline void gemv_q6_k_impl(
         const uint8_t* grp = base + rg * superblocks_per_row * kQ6KSuperBytes;
         for (size_t sb = 0; sb < superblocks_per_row; ++sb) {
             const uint8_t* blk = grp + sb * kQ6KSuperBytes;
-            const __m512 dvec = f16x16_to_f32(blk + kQ6KDOffset);
+            __m512 accd = _mm512_setzero_ps();  // sum_g dx_g * (sc0 * i0 + sc1 * i1)
             for (size_t g = 0; g < 8; ++g) {
                 const uint8_t* gp = blk + g * kQ6KGroupBytes;
                 const jxvgpu_act_q8_0_block_t* a = &qx[sb * 8 + g];
@@ -848,13 +848,12 @@ inline void gemv_q6_k_impl(
                 const float dx = a->d;
                 const __m512 sc0 = q6_scale16(gp + 384);
                 const __m512 sc1 = q6_scale16(gp + 400);
-                acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(swap_lanes_12(id0)),
-                    _mm512_mul_ps(_mm512_mul_ps(dvec, sc0), _mm512_set1_ps(dx)), acc);
-                acc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(swap_lanes_12(id1)),
-                    _mm512_mul_ps(_mm512_mul_ps(dvec, sc1), _mm512_set1_ps(dx)), acc);
+                const __m512 fk = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(swap_lanes_12(id0)), sc0,
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(swap_lanes_12(id1)), sc1));
+                accd = _mm512_fmadd_ps(fk, _mm512_set1_ps(dx), accd);
             }
+            acc = _mm512_fmadd_ps(accd, f16x16_to_f32(blk + kQ6KDOffset), acc);
         }
         store_lane_row(out, rg, acc);
     }
