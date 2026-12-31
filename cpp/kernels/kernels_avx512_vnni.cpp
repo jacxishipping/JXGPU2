@@ -1170,7 +1170,8 @@ inline void gemv_q3_k_impl(
             JXVGPU_Q3K_CHUNK(1, 0) JXVGPU_Q3K_CHUNK(1, 1) JXVGPU_Q3K_CHUNK(1, 2) JXVGPU_Q3K_CHUNK(1, 3)
 #undef JXVGPU_Q3K_CHUNK
 #undef JXVGPU_Q3K_PLANE
-            const __m512 dvec = f16x16_to_f32(blk + kQ3KDOffset);
+            // Sum over k of dx_k * (sc0 * i0 + sc1 * i1); the per-lane d is applied once.
+            __m512 accd = _mm512_setzero_ps();
             for (size_t k = 0; k < 8; ++k) {
                 const __m512i i0 = _mm512_sub_epi32(
                     ia[k][0], _mm512_set1_epi32(4 * static_cast<int>(a[k].sum_q_lo)));
@@ -1178,10 +1179,11 @@ inline void gemv_q3_k_impl(
                     ia[k][1], _mm512_set1_epi32(4 * static_cast<int>(a[k].sum_q_hi)));
                 const __m512 sc0 = q3k_scale16_f32(blk + kQ3KScaleOffset + (2 * k) * 16);
                 const __m512 sc1 = q3k_scale16_f32(blk + kQ3KScaleOffset + (2 * k + 1) * 16);
-                const __m512 factor = _mm512_mul_ps(dvec, _mm512_set1_ps(a[k].d));
-                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0), _mm512_mul_ps(factor, sc0), acc);
-                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1), _mm512_mul_ps(factor, sc1), acc);
+                const __m512 fk = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(i0), sc0, _mm512_mul_ps(_mm512_cvtepi32_ps(i1), sc1));
+                accd = _mm512_fmadd_ps(fk, _mm512_set1_ps(a[k].d), accd);
             }
+            acc = _mm512_fmadd_ps(accd, f16x16_to_f32(blk + kQ3KDOffset), acc);
         }
         store_lane_row(out, rg, acc);
     }
@@ -1244,23 +1246,28 @@ inline void gemv_q2_k_impl(
             JXVGPU_Q2K_CHUNK(1, 0) JXVGPU_Q2K_CHUNK(1, 1) JXVGPU_Q2K_CHUNK(1, 2) JXVGPU_Q2K_CHUNK(1, 3)
 #undef JXVGPU_Q2K_CHUNK
 #undef JXVGPU_Q2K_PLANE
-            const __m512 dvec = f16x16_to_f32(blk + kQ2KDOffset);
-            const __m512 dminvec = f16x16_to_f32(blk + kQ2KDminOffset);
+            // accd = sum_k dx_k * (sc0 * i0 + sc1 * i1), accm = sum_(k,bh) mn * dx_k * qsum; the
+            // per-lane d and dmin are applied once per super-block.
+            __m512 accd = _mm512_setzero_ps();
+            __m512 accm = _mm512_setzero_ps();
             for (size_t k = 0; k < 8; ++k) {
                 const float dx = a[k].d;
-                for (size_t bh = 0; bh < 2; ++bh) {
-                    const __m512i sm = _mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i*>(blk + kQ2KScaleOffset + (2 * k + bh) * 16)));
-                    const __m512 sc = _mm512_cvtepi32_ps(_mm512_and_si512(sm, m15));
-                    const __m512 mn = _mm512_cvtepi32_ps(_mm512_srli_epi32(sm, 4));
-                    const int qsum = bh == 0 ? static_cast<int>(a[k].sum_q_lo)
-                                             : static_cast<int>(a[k].sum_q_hi);
-                    acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ia[k][bh]),
-                                          _mm512_mul_ps(_mm512_mul_ps(dvec, sc), _mm512_set1_ps(dx)), acc);
-                    acc = _mm512_fnmadd_ps(_mm512_mul_ps(dminvec, mn),
-                                           _mm512_set1_ps(dx * static_cast<float>(qsum)), acc);
-                }
+                const __m512i sm0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(blk + kQ2KScaleOffset + (2 * k) * 16)));
+                const __m512i sm1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(blk + kQ2KScaleOffset + (2 * k + 1) * 16)));
+                const __m512 fk = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(ia[k][0]), _mm512_cvtepi32_ps(_mm512_and_si512(sm0, m15)),
+                    _mm512_mul_ps(_mm512_cvtepi32_ps(ia[k][1]),
+                                  _mm512_cvtepi32_ps(_mm512_and_si512(sm1, m15))));
+                accd = _mm512_fmadd_ps(fk, _mm512_set1_ps(dx), accd);
+                accm = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(sm0, 4)),
+                                       _mm512_set1_ps(dx * static_cast<float>(a[k].sum_q_lo)), accm);
+                accm = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(sm1, 4)),
+                                       _mm512_set1_ps(dx * static_cast<float>(a[k].sum_q_hi)), accm);
             }
+            acc = _mm512_fmadd_ps(accd, f16x16_to_f32(blk + kQ2KDOffset), acc);
+            acc = _mm512_fnmadd_ps(accm, f16x16_to_f32(blk + kQ2KDminOffset), acc);
         }
         store_lane_row(out, rg, acc);
     }
